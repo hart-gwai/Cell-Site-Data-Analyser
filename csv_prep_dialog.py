@@ -39,6 +39,8 @@ from .csv_prep_engine import (
     DEFAULT_BUILDING_NAME_FIELD,
     DEFAULT_CRS,
     NONE_CHOICE,
+    OBSERVER_HEIGHT_MODE_ALTITUDE,
+    OBSERVER_HEIGHT_MODE_TOWER,
     PREPARED_LAYER_NAME,
     auto_guess_mapping,
     load_csv_as_layer,
@@ -234,11 +236,28 @@ class CsvPrepDialog(QDialog):
 
         # Observer Height (at bottom)
         obs_group = QGroupBox("Observer Height")
-        obs_form = QFormLayout(obs_group)
+        obs_layout = QVBoxLayout(obs_group)
+        obs_form = QFormLayout()
         obs_form.addRow("Observer height (optional):", self.combo_observer_h)
-        dem_hint = QLabel("If observer height is blank, the DEM selected in the main window is sampled at each point.")
+        obs_layout.addLayout(obs_form)
+
+        self.radio_obs_tower = QRadioButton(
+            "Tower height (metres above ground — added to DEM at each ping)"
+        )
+        self.radio_obs_altitude = QRadioButton(
+            "Altitude (use CSV value directly — still often labelled “height”)"
+        )
+        self.radio_obs_tower.setChecked(True)
+        obs_layout.addWidget(self.radio_obs_tower)
+        obs_layout.addWidget(self.radio_obs_altitude)
+
+        dem_hint = QLabel(
+            "If the height column is not mapped, or a row is blank, the DEM "
+            "elevation at each ping is used instead. Tower-height mode requires "
+            "the DEM selected in the main window."
+        )
         dem_hint.setWordWrap(True)
-        obs_form.addRow(dem_hint)
+        obs_layout.addWidget(dem_hint)
         layout.addWidget(obs_group)
 
         scroll_area.setWidget(scroll_widget)
@@ -453,6 +472,11 @@ class CsvPrepDialog(QDialog):
                 aoi_layer=aoi_layer,
                 suffix=suffix,
                 fixed_max_r=fixed_max_r,
+                observer_height_mode=(
+                    OBSERVER_HEIGHT_MODE_ALTITUDE
+                    if self.radio_obs_altitude.isChecked()
+                    else OBSERVER_HEIGHT_MODE_TOWER
+                ),
             )
 
             from .csv_prep_engine import _prepared_ping_output_path

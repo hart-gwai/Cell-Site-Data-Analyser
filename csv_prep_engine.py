@@ -50,6 +50,13 @@ from .logic_engine import (
 PREPARED_LAYER_NAME = "Prepared_Ping_Layer"
 DEFAULT_CRS = QgsCoordinateReferenceSystem("EPSG:4326")
 
+# How mapped CSV observer-height values are interpreted before viewshed analysis.
+OBSERVER_HEIGHT_MODE_TOWER = "tower_height"
+OBSERVER_HEIGHT_MODE_ALTITUDE = "altitude"
+# Backward-compatible aliases
+OBSERVER_HEIGHT_MODE_AGL = OBSERVER_HEIGHT_MODE_TOWER
+OBSERVER_HEIGHT_MODE_AMSL = OBSERVER_HEIGHT_MODE_ALTITUDE
+
 
 def _scenario_output_dir(suffix=""):
     """Folder next to the project file named after the scenario suffix."""
@@ -463,6 +470,41 @@ def _sample_dem_at_point(dem_layer, point, source_crs):
     return float(value)
 
 
+def _resolve_observer_height(
+    raw_value,
+    dem_layer,
+    point,
+    source_crs,
+    mode=OBSERVER_HEIGHT_MODE_TOWER,
+    log_fn=None,
+):
+    """
+    Resolve observer height for viewshed analysis from MNO CSV values.
+
+    - Tower height: structure height added to DEM ground at the ping.
+    - Altitude: CSV value used directly (already absolute / as supplied).
+    - Returns None when the CSV value is missing (caller uses DEM fallback).
+    """
+    if _is_null_value(raw_value):
+        return None
+
+    candidate = _safe_float(raw_value)
+    if candidate in (0.0, 1.0):
+        return None
+
+    if mode == OBSERVER_HEIGHT_MODE_TOWER:
+        if dem_layer is None or not dem_layer.isValid():
+            raise ValueError(
+                "Select a DEM in the main window when observer height is tower height."
+            )
+        ground = _sample_dem_at_point(dem_layer, point, source_crs)
+        if ground is None:
+            return None
+        return ground + candidate
+
+    return candidate
+
+
 def _arc_angles_from_bearing(bearing, delta):
     """Build start/end azimuth as bearing ± delta degrees."""
     bearing = _safe_float(bearing)
@@ -655,7 +697,12 @@ class CsvPrepEngine:
 
             min_r = min(f[OUT_MIN_R] for f in group_feats)
             max_r = max(f[OUT_MAX_R] for f in group_feats)
-            observer_h = group_feats[0][OUT_OBSERVER_H]
+            obs_values = [
+                f[OUT_OBSERVER_H]
+                for f in group_feats
+                if f[OUT_OBSERVER_H] is not None and not _is_null_value(f[OUT_OBSERVER_H])
+            ]
+            observer_h = max(obs_values) if obs_values else group_feats[0][OUT_OBSERVER_H]
             geom = group_feats[0].geometry()
 
             out_feat = QgsFeature(fields)
@@ -688,14 +735,15 @@ class CsvPrepEngine:
         aoi_layer=None,
         suffix="",
         fixed_max_r=None,
+        observer_height_mode=OBSERVER_HEIGHT_MODE_TOWER,
     ):
         """
         Build Prepared_Ping_Layer from *source_layer* using column *mapping*.
 
-        mapping keys: tower, min_r, max_r, start_az, end_az, azimuth, beam,
-                      timestamp, observer_h
-
-        When observer height is missing, *dem_layer* is sampled at each point.
+        Observer height handling (MNO data):
+        - Tower height: DEM ground + CSV value at each ping.
+        - Altitude: CSV value used directly.
+        - No column / blank value: DEM sampled at each ping.
         """
         if source_layer is None or not source_layer.isValid():
             raise ValueError("Source layer is invalid.")
@@ -833,11 +881,14 @@ class CsvPrepEngine:
             observer_h = None
             if not _is_none_choice(mapping.get("observer_h")):
                 raw_obs = feat[mapping["observer_h"]]
-                if not _is_null_value(raw_obs):
-                    candidate = _safe_float(raw_obs)
-                    # Ignore 0/1 flags often picked up from wrong CSV columns
-                    if candidate not in (0.0, 1.0):
-                        observer_h = candidate
+                observer_h = _resolve_observer_height(
+                    raw_obs,
+                    dem_layer,
+                    geom.asPoint(),
+                    source_layer.crs(),
+                    mode=observer_height_mode,
+                    log_fn=self.log,
+                )
 
             if observer_h is None and dem_layer is not None:
                 observer_h = _sample_dem_at_point(
@@ -872,13 +923,17 @@ class CsvPrepEngine:
         out_layer.updateExtents()
 
         filled = sum(
-            1 for f in out_features if f[OUT_OBSERVER_H] is not None and not _is_null_value(f[OUT_OBSERVER_H])
+            1
+            for f in out_features
+            if f[OUT_OBSERVER_H] is not None and not _is_null_value(f[OUT_OBSERVER_H])
         )
-        if dem_layer is not None:
-            self.log(
-                f"Observer height populated for {filled}/{len(out_features)} feature(s) "
-                f"(CSV and/or DEM '{dem_layer.name()}')."
-            )
+        mode_note = ""
+        if not _is_none_choice(mapping.get("observer_h")):
+            mode_note = f", mode={observer_height_mode}"
+        self.log(
+            f"Observer height populated for {filled}/{len(out_features)} feature(s)"
+            f"{mode_note}. Unmapped/blank rows use DEM at each ping.",
+        )
 
         layer_name = f"{PREPARED_LAYER_NAME}{suffix}"
         

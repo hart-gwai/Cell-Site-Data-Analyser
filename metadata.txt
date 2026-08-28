@@ -2,7 +2,7 @@
 name=Cell Site Data Analyser
 qgisMinimumVersion=3.22
 description=An advanced Cell Site Data Analysis tool designed for locating and tracking mobile phone signals. It renders tower coverage areas and combines intersecting signals into precise viewshed patterns for spatial analysis. Must be used in conjunction with the Visibility Analysis plugin.
-version=2.0.2
+version=2.1.2
 author=hart-gwai
 email=
 

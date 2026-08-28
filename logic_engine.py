@@ -7,12 +7,13 @@ if your CSV uses different column headers.
 """
 
 import hashlib
+import json
 import math
 import os
 import re
 import traceback
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 
 import processing
 from qgis.core import (
@@ -69,6 +70,9 @@ LEGACY_MASTER_VIEWSHED_GROUPS = (
     "Master Tower Viewsheds",
 )
 VIEWSHED_LAYER_PREFIX = "Viewshed_"
+MASTER_MANIFEST_FILENAME = "master_viewshed_manifest.json"
+MASTER_RADIUS_EPS_M = 0.5
+MASTER_OBS_HEIGHT_EPS_M = 0.05
 
 ARC_SEGMENTS = 48
 OBSERVER_HEIGHT = 1.75
@@ -109,6 +113,44 @@ def _safe_file_stem(value, fallback="site"):
     stem = re.sub(r"[^\w.-]+", "_", str(value).strip())
     stem = stem.strip("._")
     return (stem[:100] if stem else fallback)
+
+
+def _dem_fingerprint(dem_layer):
+    """Stable id for the DEM used when a master viewshed was generated."""
+    if dem_layer is None:
+        return ""
+    source = ""
+    try:
+        source = dem_layer.dataProvider().dataSourceUri()
+    except Exception:
+        source = dem_layer.source() if hasattr(dem_layer, "source") else ""
+    source = os.path.normpath(str(source or dem_layer.name()))
+    crs = dem_layer.crs().authid() if dem_layer.crs() else ""
+    return f"{source}|{crs}"
+
+
+def _master_coverage_ok(stored, needed_min, needed_max, needed_obs):
+    """
+    True when an existing master still covers the required radii / observer height.
+
+    Keep when stored max reach is enough, stored inner hole is not larger than
+    needed, and stored observer is at least as tall (more visibility is safer).
+    """
+    if not stored:
+        return False
+    try:
+        stored_min = float(stored.get("min_radius", 0))
+        stored_max = float(stored.get("max_radius", -1))
+        stored_obs = float(stored.get("observer_height", OBSERVER_HEIGHT))
+    except (TypeError, ValueError):
+        return False
+    if stored_max + MASTER_RADIUS_EPS_M < needed_max:
+        return False
+    if stored_min - MASTER_RADIUS_EPS_M > needed_min:
+        return False
+    if stored_obs + MASTER_OBS_HEIGHT_EPS_M < needed_obs:
+        return False
+    return True
 
 
 def _safe_group_name(value, fallback="unknown"):
@@ -443,31 +485,44 @@ def _timestamp_subgroup_key(timestamp):
     return _safe_group_name(raw)
 
 
-def _timestamp_sort_key(label):
-    """Sort timestamp labels chronologically when parseable."""
+def _extract_timestamp_sort_start(label):
+    """
+    Parse the chronological start of a legend timestamp label.
+
+    Handles single timestamps, same-day ranges (18_48_00-18_53_00), and
+    cross-day rolling-window ranges (2026-07-17 23_50_00-2026-07-18 00_05_00).
+    """
     text = str(label or "").strip()
     if not text:
-        return (1, "")
-    normalized = text.replace("_", ":")
+        return None
+    if COMBINED_EMPTY_SUBGROUP_SUFFIX in text:
+        text = text.split(COMBINED_EMPTY_SUBGROUP_SUFFIX, 1)[0].strip()
+    match = re.search(
+        r"(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}[:_]\d{2}(?:[:_]\d{2})?)?)",
+        text,
+    )
+    if not match:
+        return None
+    date_str = match.group(1).replace("_", ":")
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
-            return (0, datetime.strptime(normalized, fmt))
+            return datetime.strptime(date_str, fmt)
         except ValueError:
             continue
-    return (1, text)
+    return None
+
+
+def _timestamp_sort_key(label):
+    """Sort timestamp labels chronologically when parseable."""
+    parsed = _extract_timestamp_sort_start(label)
+    if parsed is not None:
+        return (0, parsed)
+    return (1, str(label or "").strip())
 
 
 def _legend_subgroup_sort_key(name):
     """Chronological sort key for Step 4 legend timestamp subgroups."""
-    text = str(name or "").strip()
-    if COMBINED_EMPTY_SUBGROUP_SUFFIX in text:
-        text = text.split(COMBINED_EMPTY_SUBGROUP_SUFFIX, 1)[0].strip()
-    if " " in text and "-" in text.rsplit(" ", 1)[-1]:
-        date_part, rest = text.rsplit(" ", 1)
-        if "_" in rest and "-" in rest:
-            start_time = rest.split("-", 1)[0]
-            text = f"{date_part} {start_time}"
-    return _timestamp_sort_key(text)
+    return _timestamp_sort_key(name)
 
 
 def _repair_geometry(geom):
@@ -670,9 +725,23 @@ class TAArcViewshedEngine:
         self.last_viewshed_ta_count = 0
         self.last_viewshed_combined_count = 0
         self.skipped_master_viewsheds = []
+        self.last_master_sync_plan = None
         self._transform_wgs84_to_hk = QgsCoordinateTransform(
             CRS_WGS84, CRS_HK1980, QgsProject.instance()
         )
+        self._configure_legend_auto_collapse()
+
+    def _configure_legend_auto_collapse(self):
+        """Fold symbology legend entries in the layer tree as layers are added."""
+        if self.iface is None:
+            return
+        try:
+            view = self.iface.layerTreeView()
+            model = view.model() if view else None
+            if model is not None:
+                model.setAutoCollapseLegendNodes(0)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ utils
     def log(self, message, level=Qgis.Info):
@@ -800,10 +869,22 @@ class TAArcViewshedEngine:
         raise RuntimeError(f"Unexpected processing output type: {type(output)!r}")
 
     def _master_viewshed_output_dir(self, suffix=""):
-        """Folder next to the saved QGIS project file for Step 2 rasters."""
-        output_dir = os.path.join(self._scenario_output_dir(suffix), f"{GROUP_MASTER_VIEWSHEDS}{suffix}")
+        """
+        Shared project-level folder for master viewsheds.
+
+        Masters are tower/DEM coverage assets, not scenario-scoped. The suffix
+        argument is ignored and kept only for call-site compatibility.
+        """
+        del suffix
+        project_dir = self._project_output_dir()
+        output_dir = os.path.join(project_dir, GROUP_MASTER_VIEWSHEDS)
         os.makedirs(output_dir, exist_ok=True)
         return output_dir
+
+    def _master_viewshed_group_name(self, suffix=""):
+        """Legend group for masters — always shared, never scenario-suffixed."""
+        del suffix
+        return GROUP_MASTER_VIEWSHEDS
 
     def _ta_polygons_output_path(self, suffix=""):
         """GeoPackage for original arc sectors before cascade (Step 3)."""
@@ -868,11 +949,31 @@ class TAArcViewshedEngine:
             )
         return saved_layer, output_path
 
+    def _collapse_layer_tree_node(self, node):
+        """Fold a group or layer node and collapse expanded symbology legend entries."""
+        if node is None:
+            return
+        from qgis.core import QgsLayerTreeGroup
+
+        node.setCustomProperty("expandedLegendNodes", [])
+        # QGIS sometimes ignores the first setExpanded(False) on new nodes.
+        node.setExpanded(True)
+        node.setExpanded(False)
+
+        if isinstance(node, QgsLayerTreeGroup):
+            for child in node.children():
+                self._collapse_layer_tree_node(child)
+
+    def _collapse_layer_tree_group(self, group, recursive=True):
+        del recursive
+        self._collapse_layer_tree_node(group)
+
     def _ensure_group(self, group_name):
         root = QgsProject.instance().layerTreeRoot()
         group = root.findGroup(group_name)
         if group is None:
             group = root.insertGroup(0, group_name)
+            group.setExpanded(False)
         return group
 
     def _timestamp_subgroup_insert_index(self, parent, child_name):
@@ -890,9 +991,12 @@ class TAArcViewshedEngine:
         """Create a timestamp subgroup at its sorted legend position."""
         child = parent.findGroup(child_name)
         if child is not None:
+            child.setExpanded(False)
             return child
         index = self._timestamp_subgroup_insert_index(parent, child_name)
-        return parent.insertGroup(index, child_name)
+        child = parent.insertGroup(index, child_name)
+        child.setExpanded(False)
+        return child
 
     def _ensure_subgroup(self, parent_name, child_name):
         """Return a nested subgroup, creating parent/child groups if needed."""
@@ -900,6 +1004,7 @@ class TAArcViewshedEngine:
         parent = root.findGroup(parent_name)
         if parent is None:
             parent = root.insertGroup(0, parent_name)
+            parent.setExpanded(False)
         return self._insert_timestamp_subgroup(parent, child_name)
 
     def _prepare_timestamp_subgroups(self, parent_name, ts_keys):
@@ -979,19 +1084,27 @@ class TAArcViewshedEngine:
                 )
 
     def _hide_viewshed_group(self, group_name):
-        """Collapse viewshed output groups in the legend (hidden until user enables)."""
+        """Hide and collapse viewshed output groups and timestamp subgroups."""
         group = QgsProject.instance().layerTreeRoot().findGroup(group_name)
         if group is not None:
+            self._collapse_layer_tree_group(group, recursive=True)
             group.setItemVisibilityChecked(False)
 
     def _apply_default_multicolour_symbology(self, group_names):
         """Apply multicoloured symbology to freshly generated viewshed groups."""
         from .symbology_engine import SYMBOL_MODE_MULTI, apply_viewshed_symbology
 
+        root = QgsProject.instance().layerTreeRoot()
         for group_name in group_names:
             try:
                 apply_viewshed_symbology(group_name, SYMBOL_MODE_MULTI)
             except ValueError:
+                pass
+            self._collapse_layer_tree_group(root.findGroup(group_name))
+        if self.iface is not None:
+            try:
+                self.iface.layerTreeView().repaint()
+            except Exception:
                 pass
 
     def _compute_clipped_viewshed_binary(
@@ -1359,14 +1472,22 @@ class TAArcViewshedEngine:
         Build Cell_Site -> viewshed file path mapping from the current project.
 
         Uses in-memory paths from Step 2 when available, otherwise loads rasters
-        from the Master Viewshed group or output folder on disk.
+        from the shared Master Viewshed group/folder, then legacy scenario folders.
         """
         if self.master_viewshed_paths:
             return self.master_viewshed_paths
 
         resolved = {}
         root = QgsProject.instance().layerTreeRoot()
-        group_names = (f"{GROUP_MASTER_VIEWSHEDS}{suffix}", GROUP_MASTER_VIEWSHEDS) + LEGACY_MASTER_VIEWSHED_GROUPS
+        group_names = [GROUP_MASTER_VIEWSHEDS] + list(LEGACY_MASTER_VIEWSHED_GROUPS)
+        # Include older scenario-suffixed master groups as a fallback.
+        for child in root.children():
+            if not hasattr(child, "name"):
+                continue
+            name = child.name()
+            if name.startswith(GROUP_MASTER_VIEWSHEDS) and name not in group_names:
+                group_names.append(name)
+
         for group_name in group_names:
             group = root.findGroup(group_name)
             if group is None:
@@ -1380,7 +1501,7 @@ class TAArcViewshedEngine:
                     continue
                 tower = _tower_key(name[len(VIEWSHED_LAYER_PREFIX):])
                 path = _raster_file_path(layer)
-                if tower and path and os.path.isfile(path):
+                if tower and path and os.path.isfile(path) and tower not in resolved:
                     resolved[tower] = path
 
         if not resolved:
@@ -1391,12 +1512,30 @@ class TAArcViewshedEngine:
 
             output_dirs = []
             if project_dir:
-                for name in (GROUP_MASTER_VIEWSHEDS,) + LEGACY_MASTER_VIEWSHED_GROUPS:
+                shared = os.path.join(project_dir, GROUP_MASTER_VIEWSHEDS)
+                if os.path.isdir(shared):
+                    output_dirs.append(shared)
+                for name in LEGACY_MASTER_VIEWSHED_GROUPS:
                     path = os.path.join(project_dir, name)
                     if os.path.isdir(path):
                         output_dirs.append(path)
+                # Legacy scenario-nested Master Viewshed_* folders.
+                for root_dir, dirnames, _filenames in os.walk(project_dir):
+                    depth = root_dir[len(project_dir):].count(os.sep)
+                    if depth > 2:
+                        dirnames[:] = []
+                        continue
+                    for dirname in list(dirnames):
+                        if dirname.startswith(GROUP_MASTER_VIEWSHEDS):
+                            path = os.path.join(root_dir, dirname)
+                            if path not in output_dirs:
+                                output_dirs.append(path)
 
             sites_layer = self.find_layer_by_name(LAYER_UNIQUE_SITES)
+            # Also try scenario-suffixed unique sites layers.
+            if sites_layer is None and suffix:
+                sites_layer = self.find_layer_by_name(f"{LAYER_UNIQUE_SITES}{suffix}")
+
             for output_dir in output_dirs:
                 if not sites_layer:
                     break
@@ -1418,11 +1557,14 @@ class TAArcViewshedEngine:
 
         if resolved:
             self.master_viewshed_paths.update(resolved)
-            self.master_viewshed_output_dir = os.path.dirname(
-                next(iter(resolved.values()))
-            )
+            try:
+                self.master_viewshed_output_dir = self._master_viewshed_output_dir()
+            except RuntimeError:
+                self.master_viewshed_output_dir = os.path.dirname(
+                    next(iter(resolved.values()))
+                )
             self.log(
-                f"Resolved {len(resolved)} master viewshed(s) for Step 4."
+                f"Resolved {len(resolved)} master viewshed(s) for analysis."
             )
         return self.master_viewshed_paths
 
@@ -1678,40 +1820,47 @@ class TAArcViewshedEngine:
         return saved_layer
 
     # ----------------------------------------------------------- Step 2
-    def generate_master_viewsheds(self, sites_layer, dem_layer, progress_callback=None, cancel_fn=None, suffix=""):
-        """
-        Generate one 360° donut viewshed per tower using visibility algorithms.
-        RADIUS_IN = min_radius (inner dead-zone), RADIUS_OBS = max_radius.
-        """
-        self.master_viewshed_paths.clear()
-        self.skipped_master_viewsheds = []
-        output_dir = self._master_viewshed_output_dir(suffix)
-        self.master_viewshed_output_dir = output_dir
-        self.log(f"Writing master viewsheds to: {output_dir}")
-        _require_processing_algorithm("visibility:createviewpoints")
-        _require_processing_algorithm("visibility:viewshed")
-        if dem_layer.crs().mapUnits() != 0:
-            raise ValueError(
-                "DEM must use a projected CRS in metres (e.g. EPSG:2326). "
-                f"Current DEM CRS: {dem_layer.crs().authid()}"
-            )
+    def _master_manifest_path(self, output_dir):
+        return os.path.join(output_dir, MASTER_MANIFEST_FILENAME)
 
-        features = list(sites_layer.getFeatures())
-        total = len(features) or 1
-        sites_crs = sites_layer.crs()
+    def _load_master_manifest(self, output_dir):
+        path = self._master_manifest_path(output_dir)
+        if not os.path.isfile(path):
+            return {"dem_id": "", "towers": {}}
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict):
+                return {"dem_id": "", "towers": {}}
+            towers = data.get("towers") or {}
+            if not isinstance(towers, dict):
+                towers = {}
+            return {"dem_id": str(data.get("dem_id") or ""), "towers": towers}
+        except (OSError, json.JSONDecodeError) as exc:
+            self.log(f"Could not read master manifest {path}: {exc}", Qgis.Warning)
+            return {"dem_id": "", "towers": {}}
+
+    def _write_master_manifest(self, output_dir, dem_id, tower_entries):
+        payload = {
+            "dem_id": dem_id,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "towers": tower_entries,
+        }
+        path = self._master_manifest_path(output_dir)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+
+    def _site_tower_specs(self, sites_layer):
+        """Return ordered list of tower requirement dicts from unique sites."""
         tower_field = _first_matching_field(sites_layer.fields(), FIELD_TOWER)
         if not tower_field:
             raise ValueError("Unique sites layer is missing a Cell_Site field.")
 
-        for idx, feat in enumerate(features):
-            if cancel_fn and cancel_fn():
-                return False
-
-            if progress_callback:
-                progress_callback(int(100 * idx / total))
-
+        specs = []
+        for idx, feat in enumerate(sites_layer.getFeatures()):
             tower = _tower_key(feat[tower_field])
-            file_stem = _safe_file_stem(tower, f"site_{idx}")
+            if not tower:
+                continue
             min_radius = float(feat["min_radius"])
             max_radius = float(feat["max_radius"])
             observer_height = OBSERVER_HEIGHT
@@ -1724,142 +1873,525 @@ class TAArcViewshedEngine:
                             observer_height = candidate
                     except (TypeError, ValueError):
                         pass
+            if min_radius >= max_radius:
+                min_radius = 0.0
+            specs.append(
+                {
+                    "tower": tower,
+                    "idx": idx,
+                    "feat": feat,
+                    "file_stem": _safe_file_stem(tower, f"site_{idx}"),
+                    "min_radius": min_radius,
+                    "max_radius": max_radius,
+                    "observer_height": observer_height,
+                }
+            )
+        return specs
 
-            if max_radius <= 0:
+    def _collect_master_candidates(self, suffix=""):
+        """
+        Gather reusable master metadata from the shared Master Viewshed cache,
+        legacy scenario folders, and Master Viewshed layers already in the project.
+        """
+        del suffix  # masters are shared; suffix kept for call-site compatibility
+        candidates = {}
+
+        def _register(tower, entry, prefer=False):
+            if not tower or not entry:
+                return
+            path = entry.get("path")
+            if not path or not os.path.isfile(path):
+                return
+            existing = candidates.get(tower)
+            if existing is None or prefer:
+                candidates[tower] = dict(entry)
+                return
+            # Prefer the larger max_radius coverage when both are valid files.
+            try:
+                if float(entry.get("max_radius", -1)) > float(existing.get("max_radius", -1)):
+                    candidates[tower] = dict(entry)
+            except (TypeError, ValueError):
+                pass
+
+        try:
+            project_dir = self._project_output_dir()
+        except RuntimeError:
+            project_dir = ""
+
+        search_dirs = []
+        try:
+            shared_dir = self._master_viewshed_output_dir()
+            search_dirs.append(shared_dir)
+        except RuntimeError:
+            shared_dir = ""
+
+        if project_dir and os.path.isdir(project_dir):
+            for root, dirnames, _filenames in os.walk(project_dir):
+                depth = root[len(project_dir):].count(os.sep)
+                if depth > 2:
+                    dirnames[:] = []
+                    continue
+                for dirname in list(dirnames):
+                    if dirname.startswith(GROUP_MASTER_VIEWSHEDS) or dirname in LEGACY_MASTER_VIEWSHED_GROUPS:
+                        search_dirs.append(os.path.join(root, dirname))
+
+        seen_dirs = set()
+        for output_dir in search_dirs:
+            norm = os.path.normpath(output_dir)
+            if norm in seen_dirs or not os.path.isdir(norm):
+                continue
+            seen_dirs.add(norm)
+            manifest = self._load_master_manifest(norm)
+            prefer = bool(shared_dir) and norm == os.path.normpath(shared_dir)
+            for tower, meta in (manifest.get("towers") or {}).items():
+                key = _tower_key(tower)
+                path = meta.get("path") or os.path.join(
+                    norm, f"{meta.get('file_stem') or _safe_file_stem(key)}_viewshed.tif"
+                )
+                _register(
+                    key,
+                    {
+                        "path": os.path.normpath(path),
+                        "min_radius": meta.get("min_radius", 0),
+                        "max_radius": meta.get("max_radius", -1),
+                        "observer_height": meta.get("observer_height", OBSERVER_HEIGHT),
+                        "dem_id": manifest.get("dem_id") or meta.get("dem_id") or "",
+                        "file_stem": meta.get("file_stem") or _safe_file_stem(key),
+                    },
+                    prefer=prefer,
+                )
+
+        root = QgsProject.instance().layerTreeRoot()
+        group_names = [GROUP_MASTER_VIEWSHEDS] + list(LEGACY_MASTER_VIEWSHED_GROUPS)
+        for child in root.children():
+            if not hasattr(child, "name"):
+                continue
+            name = child.name()
+            if name.startswith(GROUP_MASTER_VIEWSHEDS) and name not in group_names:
+                group_names.append(name)
+
+        for group_name in group_names:
+            group = root.findGroup(group_name)
+            if group is None:
+                continue
+            for node in group.findLayers():
+                layer = node.layer()
+                if layer is None or layer.type() != QgsMapLayerType.RasterLayer:
+                    continue
+                name = layer.name()
+                if not name.startswith(VIEWSHED_LAYER_PREFIX):
+                    continue
+                tower = _tower_key(name[len(VIEWSHED_LAYER_PREFIX):])
+                path = _raster_file_path(layer)
+                if not tower or not path or not os.path.isfile(path):
+                    continue
+                if tower in candidates:
+                    continue
+                _register(
+                    tower,
+                    {
+                        "path": os.path.normpath(path),
+                        "min_radius": 0,
+                        "max_radius": float("inf"),
+                        "observer_height": OBSERVER_HEIGHT,
+                        "dem_id": "",
+                        "file_stem": _safe_file_stem(tower),
+                        "unverified": True,
+                    },
+                )
+
+        return candidates
+
+    def plan_master_viewshed_sync(self, sites_layer, dem_layer, suffix="", force_rebuild=False):
+        """
+        Compare unique-site requirements to reusable masters.
+
+        Returns a plan dict: keep / rebuild / new lists and a summary string.
+        """
+        specs = self._site_tower_specs(sites_layer)
+        dem_id = _dem_fingerprint(dem_layer)
+        candidates = {} if force_rebuild else self._collect_master_candidates(suffix=suffix)
+
+        keep = []
+        rebuild = []
+        new = []
+
+        try:
+            output_dir = self._master_viewshed_output_dir()
+        except RuntimeError:
+            output_dir = ""
+
+        # Also accept TIFFs still sitting in older scenario-scoped master folders.
+        legacy_dirs = []
+        if output_dir:
+            legacy_dirs.append(output_dir)
+        try:
+            project_dir = self._project_output_dir()
+        except RuntimeError:
+            project_dir = ""
+        if project_dir and os.path.isdir(project_dir):
+            for root, dirnames, _filenames in os.walk(project_dir):
+                depth = root[len(project_dir):].count(os.sep)
+                if depth > 2:
+                    dirnames[:] = []
+                    continue
+                for dirname in list(dirnames):
+                    if dirname.startswith(GROUP_MASTER_VIEWSHEDS) or dirname in LEGACY_MASTER_VIEWSHED_GROUPS:
+                        path = os.path.join(root, dirname)
+                        if path not in legacy_dirs:
+                            legacy_dirs.append(path)
+
+        for spec in specs:
+            tower = spec["tower"]
+            if spec["max_radius"] <= 0:
+                continue
+            candidate = candidates.get(tower)
+
+            # Raster exists but has no usable manifest (pre-sync projects, or
+            # a layer in the Master Viewshed group). Adopt current radii so
+            # we keep instead of rebuilding everything on first run.
+            if not force_rebuild:
+                legacy_path = None
+                for folder in legacy_dirs:
+                    probe = os.path.normpath(
+                        os.path.join(folder, f"{spec['file_stem']}_viewshed.tif")
+                    )
+                    if os.path.isfile(probe):
+                        # Prefer the shared cache path when present.
+                        legacy_path = probe
+                        if output_dir and os.path.normpath(folder) == os.path.normpath(output_dir):
+                            break
+                if legacy_path and (
+                    candidate is None or candidate.get("unverified")
+                ):
+                    candidate = {
+                        "path": legacy_path,
+                        "min_radius": spec["min_radius"],
+                        "max_radius": spec["max_radius"],
+                        "observer_height": spec["observer_height"],
+                        "dem_id": dem_id,
+                        "file_stem": spec["file_stem"],
+                    }
+                elif candidate and (
+                    candidate.get("unverified")
+                    or candidate.get("max_radius") in (None, -1)
+                ):
+                    candidate = {
+                        "path": candidate["path"],
+                        "min_radius": spec["min_radius"],
+                        "max_radius": spec["max_radius"],
+                        "observer_height": spec["observer_height"],
+                        "dem_id": dem_id or candidate.get("dem_id") or "",
+                        "file_stem": spec["file_stem"],
+                    }
+
+            dem_ok = True
+            if candidate and candidate.get("dem_id") and dem_id:
+                dem_ok = candidate["dem_id"] == dem_id
+            can_keep = (
+                not force_rebuild
+                and dem_ok
+                and _master_coverage_ok(
+                    candidate,
+                    spec["min_radius"],
+                    spec["max_radius"],
+                    spec["observer_height"],
+                )
+            ) if candidate else False
+
+            item = dict(spec)
+            if can_keep:
+                item["path"] = candidate["path"]
+                item["stored"] = candidate
+                keep.append(item)
+            elif candidate and os.path.isfile(candidate.get("path", "")):
+                item["path"] = candidate["path"]
+                item["stored"] = candidate
+                item["reason"] = "coverage or DEM no longer adequate"
+                rebuild.append(item)
+            else:
+                item["reason"] = "no existing master"
+                new.append(item)
+
+        summary = (
+            f"{len(keep)} keep · {len(rebuild)} rebuild · {len(new)} new"
+        )
+        plan = {
+            "keep": keep,
+            "rebuild": rebuild,
+            "new": new,
+            "summary": summary,
+            "dem_id": dem_id,
+            "force_rebuild": force_rebuild,
+        }
+        self.last_master_sync_plan = plan
+        return plan
+
+    def _remove_raster_layers_named(self, layer_name):
+        """Remove all project layers with the given name."""
+        for layer in list(QgsProject.instance().mapLayersByName(layer_name)):
+            QgsProject.instance().removeMapLayer(layer.id())
+
+    def _generate_one_master_viewshed(
+        self,
+        spec,
+        dem_layer,
+        sites_crs,
+        output_dir,
+        group_name,
+        dem_crs=None,
+    ):
+        """Create one master viewshed TIFF and add it to the project."""
+        tower = spec["tower"]
+        min_radius = spec["min_radius"]
+        max_radius = spec["max_radius"]
+        observer_height = spec["observer_height"]
+        file_stem = spec["file_stem"]
+        feat = spec["feat"]
+
+        viewshed_path = os.path.normpath(
+            os.path.join(output_dir, f"{file_stem}_viewshed.tif")
+        )
+        self._remove_output_files(viewshed_path)
+        self._remove_raster_layers_named(f"{VIEWSHED_LAYER_PREFIX}{tower}")
+
+        self._log_tower_dem_diagnostics(feat, dem_layer, tower, sites_crs)
+
+        obs_pt, obs_crs = self._observer_point_for_dem(
+            feat.geometry(), sites_crs, dem_layer
+        )
+        vp_input = None
+        last_error = None
+        radius_attempts = [min_radius]
+        if min_radius > 0:
+            radius_attempts.append(0.0)
+
+        for attempt_min_r in radius_attempts:
+            if attempt_min_r != min_radius:
+                self.log(
+                    f"Retrying '{tower}' with RADIUS_IN=0 "
+                    f"(original inner radius {min_radius} m failed).",
+                    Qgis.Warning,
+                )
+
+            attempt_layer = QgsVectorLayer(
+                f"Point?crs={obs_crs}", f"vp_{file_stem}_{attempt_min_r}", "memory"
+            )
+            attempt_provider = attempt_layer.dataProvider()
+            attempt_provider.addAttributes([QgsField("radius_in", QVariant.Double)])
+            attempt_layer.updateFields()
+            attempt_feat = QgsFeature(attempt_layer.fields())
+            attempt_feat.setGeometry(QgsGeometry.fromPointXY(obs_pt))
+            attempt_feat.setAttributes([attempt_min_r])
+            attempt_provider.addFeatures([attempt_feat])
+            attempt_layer.updateExtents()
+
+            try:
+                create_params = {
+                    "OBSERVER_POINTS": attempt_layer,
+                    "DEM": dem_layer,
+                    "RADIUS": max_radius,
+                    "OBS_HEIGHT": observer_height,
+                    "TARGET_HEIGHT": TARGET_HEIGHT,
+                    "OUTPUT": "memory:",
+                }
+                if attempt_min_r > 0:
+                    create_params["RADIUS_IN_FIELD"] = "radius_in"
+
+                vp_result = processing.run(
+                    "visibility:createviewpoints",
+                    create_params,
+                )
+
+                candidate = self._load_processing_layer(
+                    vp_result.get("OUTPUT"), f"viewpoints_{file_stem}"
+                )
+                if candidate.featureCount() == 0:
+                    raise RuntimeError(
+                        "No viewpoints in the chosen area (outside DEM or nodata)."
+                    )
+                vp_input = candidate
+                break
+            except Exception as exc:
+                last_error = exc
+
+        if vp_input is None:
+            raise last_error or RuntimeError(
+                "Could not create viewpoints for this tower."
+            )
+
+        processing.run(
+            "visibility:viewshed",
+            {
+                "DEM": dem_layer,
+                "OBSERVER_POINTS": vp_input,
+                "OUTPUT": viewshed_path,
+                "ANALYSIS_TYPE": 0,
+                "OPERATOR": 0,
+                "USE_CURVATURE": False,
+                "REFRACTION": 0.13,
+            },
+        )
+
+        if not os.path.isfile(viewshed_path):
+            raise RuntimeError("viewshed output file was not created")
+
+        try:
+            _compress_viewshed_file_in_place(viewshed_path)
+        except Exception as exc:
+            self.log(
+                f"Could not compress master viewshed for '{tower}': {exc}",
+                Qgis.Warning,
+            )
+
+        self._add_raster_to_project(
+            viewshed_path,
+            f"{VIEWSHED_LAYER_PREFIX}{tower}",
+            group_name,
+            crs=dem_crs,
+        )
+        self.log(
+            f"Master viewshed for {tower}: RADIUS_IN={min_radius}, RADIUS_OBS={max_radius}"
+        )
+        return viewshed_path
+
+    def sync_master_viewsheds(
+        self,
+        sites_layer,
+        dem_layer,
+        progress_callback=None,
+        cancel_fn=None,
+        suffix="",
+        force_rebuild=False,
+        plan=None,
+    ):
+        """
+        Keep reusable masters, rebuild invalidated ones, and generate new sites.
+
+        Writes a manifest next to the shared project Master Viewshed folder.
+        """
+        self.skipped_master_viewsheds = []
+        output_dir = self._master_viewshed_output_dir()
+        self.master_viewshed_output_dir = output_dir
+        group_name = self._master_viewshed_group_name()
+        dem_id = _dem_fingerprint(dem_layer)
+
+        if plan is None:
+            plan = self.plan_master_viewshed_sync(
+                sites_layer, dem_layer, suffix=suffix, force_rebuild=force_rebuild
+            )
+        self.last_master_sync_plan = plan
+        self.log(f"Master viewshed sync: {plan['summary']} → {output_dir}")
+
+        _require_processing_algorithm("visibility:createviewpoints")
+        _require_processing_algorithm("visibility:viewshed")
+        if dem_layer.crs().mapUnits() != 0:
+            raise ValueError(
+                "DEM must use a projected CRS in metres (e.g. EPSG:2326). "
+                f"Current DEM CRS: {dem_layer.crs().authid()}"
+            )
+
+        sites_crs = sites_layer.crs()
+        dem_crs = dem_layer.crs()
+        paths = {}
+        manifest_towers = {}
+
+        # Keep existing coverage; re-home layers into the shared Master Viewshed group.
+        for item in plan["keep"]:
+            tower = item["tower"]
+            path = os.path.normpath(item["path"])
+            paths[tower] = path
+            layer_name = f"{VIEWSHED_LAYER_PREFIX}{tower}"
+            self._remove_raster_layers_named(layer_name)
+            self._add_raster_to_project(path, layer_name, group_name, crs=dem_crs)
+            stored = item.get("stored") or {}
+            manifest_towers[tower] = {
+                "path": path,
+                "file_stem": item["file_stem"],
+                "min_radius": float(stored.get("min_radius", item["min_radius"])),
+                "max_radius": float(stored.get("max_radius", item["max_radius"])),
+                "observer_height": float(
+                    stored.get("observer_height", item["observer_height"])
+                ),
+                "dem_id": stored.get("dem_id") or dem_id,
+            }
+            self.log(
+                f"Keeping master viewshed for {tower} "
+                f"(stored max={manifest_towers[tower]['max_radius']}, "
+                f"needed max={item['max_radius']})"
+            )
+
+        to_build = list(plan["rebuild"]) + list(plan["new"])
+        total = len(to_build) or 1
+        for idx, item in enumerate(to_build):
+            if cancel_fn and cancel_fn():
+                return False
+            if progress_callback:
+                progress_callback(int(100 * idx / total))
+
+            tower = item["tower"]
+            if item["max_radius"] <= 0:
                 self.skipped_master_viewsheds.append(
-                    (tower, f"invalid max_radius {max_radius}")
+                    (tower, f"invalid max_radius {item['max_radius']}")
                 )
                 self.log(
-                    f"Skipping tower '{tower}': invalid max_radius {max_radius}.",
+                    f"Skipping tower '{tower}': invalid max_radius {item['max_radius']}.",
                     Qgis.Warning,
                 )
                 continue
-            if min_radius >= max_radius:
-                min_radius = 0.0
-
-            viewshed_path = os.path.normpath(
-                os.path.join(output_dir, f"{file_stem}_viewshed.tif")
-            )
-            self._remove_output_files(viewshed_path)
-
-            self._log_tower_dem_diagnostics(feat, dem_layer, tower, sites_crs)
-
-            obs_pt, obs_crs = self._observer_point_for_dem(
-                feat.geometry(), sites_crs, dem_layer
-            )
-            vp_input = None
-            last_error = None
-            radius_attempts = [min_radius]
-            if min_radius > 0:
-                radius_attempts.append(0.0)
-
-            for attempt_min_r in radius_attempts:
-                if attempt_min_r != min_radius:
-                    self.log(
-                        f"Retrying '{tower}' with RADIUS_IN=0 "
-                        f"(original inner radius {min_radius} m failed).",
-                        Qgis.Warning,
-                    )
-
-                attempt_layer = QgsVectorLayer(
-                    f"Point?crs={obs_crs}", f"vp_{file_stem}_{attempt_min_r}", "memory"
-                )
-                attempt_provider = attempt_layer.dataProvider()
-                attempt_provider.addAttributes([QgsField("radius_in", QVariant.Double)])
-                attempt_layer.updateFields()
-                attempt_feat = QgsFeature(attempt_layer.fields())
-                attempt_feat.setGeometry(QgsGeometry.fromPointXY(obs_pt))
-                attempt_feat.setAttributes([attempt_min_r])
-                attempt_provider.addFeatures([attempt_feat])
-                attempt_layer.updateExtents()
-
-                try:
-                    create_params = {
-                        "OBSERVER_POINTS": attempt_layer,
-                        "DEM": dem_layer,
-                        "RADIUS": max_radius,
-                        "OBS_HEIGHT": observer_height,
-                        "TARGET_HEIGHT": TARGET_HEIGHT,
-                        "OUTPUT": "memory:",
-                    }
-                    if attempt_min_r > 0:
-                        create_params["RADIUS_IN_FIELD"] = "radius_in"
-
-                    vp_result = processing.run(
-                        "visibility:createviewpoints",
-                        create_params,
-                    )
-
-                    candidate = self._load_processing_layer(
-                        vp_result.get("OUTPUT"), f"viewpoints_{file_stem}"
-                    )
-                    if candidate.featureCount() == 0:
-                        raise RuntimeError(
-                            "No viewpoints in the chosen area (outside DEM or nodata)."
-                        )
-                    vp_input = candidate
-                    break
-                except Exception as exc:
-                    last_error = exc
 
             try:
-                if vp_input is None:
-                    raise last_error or RuntimeError(
-                        "Could not create viewpoints for this tower."
-                    )
-
-                processing.run(
-                    "visibility:viewshed",
-                    {
-                        "DEM": dem_layer,
-                        "OBSERVER_POINTS": vp_input,
-                        "OUTPUT": viewshed_path,
-                        "ANALYSIS_TYPE": 0,
-                        "OPERATOR": 0,
-                        "USE_CURVATURE": False,
-                        "REFRACTION": 0.13,
-                    },
+                viewshed_path = self._generate_one_master_viewshed(
+                    item,
+                    dem_layer,
+                    sites_crs,
+                    output_dir,
+                    group_name,
+                    dem_crs=dem_crs,
                 )
             except Exception as exc:
                 self.skipped_master_viewsheds.append((tower, str(exc)))
                 self.log(
                     f"Skipping tower '{tower}' "
-                    f"(RADIUS_IN={min_radius}, RADIUS_OBS={max_radius}): {exc}",
+                    f"(RADIUS_IN={item['min_radius']}, RADIUS_OBS={item['max_radius']}): {exc}",
                     Qgis.Warning,
                 )
                 continue
 
-            if not os.path.isfile(viewshed_path):
-                self.skipped_master_viewsheds.append(
-                    (tower, "viewshed output file was not created")
-                )
-                self.log(
-                    f"Skipping tower '{tower}': viewshed output was not created.",
-                    Qgis.Warning,
-                )
-                continue
-
-            try:
-                _compress_viewshed_file_in_place(viewshed_path)
-            except Exception as exc:
-                self.log(
-                    f"Could not compress master viewshed for '{tower}': {exc}",
-                    Qgis.Warning,
-                )
-
-            self.master_viewshed_paths[tower] = viewshed_path
-            self._add_raster_to_project(
-                viewshed_path,
-                f"Viewshed_{tower}",
-                f"{GROUP_MASTER_VIEWSHEDS}{suffix}",
-                crs=self.dem_layer.crs() if hasattr(self, 'dem_layer') and self.dem_layer else None
-            )
-            self.log(
-                f"Master viewshed for {tower}: RADIUS_IN={min_radius}, RADIUS_OBS={max_radius}"
-            )
+            paths[tower] = viewshed_path
+            manifest_towers[tower] = {
+                "path": viewshed_path,
+                "file_stem": item["file_stem"],
+                "min_radius": item["min_radius"],
+                "max_radius": item["max_radius"],
+                "observer_height": item["observer_height"],
+                "dem_id": dem_id,
+            }
 
         if progress_callback:
             progress_callback(100)
+
+        self.master_viewshed_paths = dict(paths)
+        # Preserve unused masters already in this scenario manifest.
+        existing_manifest = self._load_master_manifest(output_dir)
+        for tower, meta in (existing_manifest.get("towers") or {}).items():
+            key = _tower_key(tower)
+            if key in manifest_towers:
+                continue
+            path = meta.get("path") or os.path.join(
+                output_dir, f"{meta.get('file_stem') or _safe_file_stem(key)}_viewshed.tif"
+            )
+            if os.path.isfile(path):
+                manifest_towers[key] = {
+                    "path": os.path.normpath(path),
+                    "file_stem": meta.get("file_stem") or _safe_file_stem(key),
+                    "min_radius": meta.get("min_radius", 0),
+                    "max_radius": meta.get("max_radius", -1),
+                    "observer_height": meta.get("observer_height", OBSERVER_HEIGHT),
+                    "dem_id": meta.get("dem_id") or existing_manifest.get("dem_id") or dem_id,
+                }
+
+        self._write_master_manifest(output_dir, dem_id, manifest_towers)
 
         if not self.master_viewshed_paths:
             details = "; ".join(
@@ -1868,20 +2400,92 @@ class TAArcViewshedEngine:
             if len(self.skipped_master_viewsheds) > 5:
                 details += f"; …and {len(self.skipped_master_viewsheds) - 5} more"
             raise RuntimeError(
-                "No master viewsheds were created. "
+                "No master viewsheds were available. "
                 f"All {len(self.skipped_master_viewsheds)} tower(s) were skipped. {details}"
             )
 
         if self.skipped_master_viewsheds:
             self.log(
-                f"Step 2 finished with {len(self.master_viewshed_paths)} viewshed(s); "
+                f"Master sync finished with {len(self.master_viewshed_paths)} viewshed(s); "
                 f"skipped {len(self.skipped_master_viewsheds)} tower(s).",
                 Qgis.Warning,
             )
-        # Also hide the new group
-        self._hide_viewshed_group(f"{GROUP_MASTER_VIEWSHEDS}{suffix}")
-        self._apply_default_multicolour_symbology([f"{GROUP_MASTER_VIEWSHEDS}{suffix}"])
+
+        self._apply_default_multicolour_symbology([group_name])
+        self._hide_viewshed_group(group_name)
         return True
+
+    def generate_master_viewsheds(
+        self,
+        sites_layer,
+        dem_layer,
+        progress_callback=None,
+        cancel_fn=None,
+        suffix="",
+        force_rebuild=False,
+    ):
+        """
+        Sync or generate 360° master viewsheds per tower.
+
+        By default reuses existing rasters whose coverage is still adequate.
+        Pass force_rebuild=True to regenerate every tower.
+        """
+        return self.sync_master_viewsheds(
+            sites_layer,
+            dem_layer,
+            progress_callback=progress_callback,
+            cancel_fn=cancel_fn,
+            suffix=suffix,
+            force_rebuild=force_rebuild,
+        )
+
+    def ensure_master_viewsheds(
+        self,
+        sites_layer,
+        dem_layer,
+        suffix="",
+        auto_update=False,
+        progress_callback=None,
+        cancel_fn=None,
+    ):
+        """
+        Ensure every unique site has an adequate master viewshed.
+
+        If auto_update is False and work is needed, raises RuntimeError.
+        """
+        plan = self.plan_master_viewshed_sync(
+            sites_layer, dem_layer, suffix=suffix, force_rebuild=False
+        )
+        needed = len(plan["rebuild"]) + len(plan["new"])
+        if needed == 0:
+            # Register kept paths for later clip/multiply.
+            self.master_viewshed_paths = {
+                item["tower"]: os.path.normpath(item["path"]) for item in plan["keep"]
+            }
+            try:
+                self.master_viewshed_output_dir = self._master_viewshed_output_dir()
+            except RuntimeError:
+                pass
+            self.log(f"Master viewsheds already adequate ({plan['summary']}).")
+            return plan
+
+        if not auto_update:
+            raise RuntimeError(
+                f"Master viewsheds need updating ({plan['summary']}). "
+                "Run Step 2 — Generate / Update Master Viewsheds, "
+                "or enable 'Auto-update masters if needed'."
+            )
+
+        self.sync_master_viewsheds(
+            sites_layer,
+            dem_layer,
+            progress_callback=progress_callback,
+            cancel_fn=cancel_fn,
+            suffix=suffix,
+            force_rebuild=False,
+            plan=plan,
+        )
+        return plan
 
     def _apply_rolling_window_to_arcs(self, arcs, rolling_window):
         """
@@ -2499,11 +3103,11 @@ class TAArcViewshedEngine:
             f"'{ta_group_name}', {combined_count} layer(s) in "
             f"'{combined_group_name}'."
         )
-        for group_name in (ta_group_name, combined_group_name):
-            self._hide_viewshed_group(group_name)
         self._apply_default_multicolour_symbology(
             [ta_group_name, combined_group_name]
         )
+        for group_name in (ta_group_name, combined_group_name):
+            self._hide_viewshed_group(group_name)
         return True
 
 

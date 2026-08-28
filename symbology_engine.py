@@ -3,7 +3,6 @@
 
 import re
 from collections import defaultdict
-from datetime import datetime
 
 from qgis.core import (
     Qgis,
@@ -23,6 +22,7 @@ from .logic_engine import (
     GROUP_VIEWSHED_WITH_TA,
     LEGACY_MASTER_VIEWSHED_GROUPS,
     LOG_TAG,
+    _timestamp_sort_key,
 )
 
 SYMBOL_MODE_MONO = "mono"
@@ -52,37 +52,6 @@ _OSM_TIMESTAMP_STOPS = (
 
 def _log(message, level=Qgis.Info):
     QgsMessageLog.logMessage(message, LOG_TAG, level)
-
-
-def _parse_timestamp_label(label):
-    """Parse a legend subgroup name back into a datetime when possible.
-    Extracts the first valid timestamp from strings like '2026-03-13 15_38_00-16_03_00'.
-    """
-    text = str(label or "").strip()
-    if not text:
-        return None
-    
-    # Try to find a date or date-time pattern.
-    # Matches 'YYYY-MM-DD', 'YYYY-MM-DD HH_MM', or 'YYYY-MM-DD HH_MM_SS'
-    match = re.search(r"(\d{4}-\d{2}-\d{2}(?: \d{2}_\d{2}(?:_\d{2})?)?)", text)
-    if not match:
-        return None
-        
-    date_str = match.group(1).replace("_", ":")
-    
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(date_str, fmt)
-        except ValueError:
-            continue
-    return None
-
-
-def _timestamp_sort_key(label):
-    parsed = _parse_timestamp_label(label)
-    if parsed is not None:
-        return (0, parsed)
-    return (1, str(label or ""))
 
 
 def _interpolate_stops(stops, t):
@@ -118,8 +87,16 @@ def _distinct_colors(count):
 
 
 def _group_names_for_lookup(group_name):
-    if group_name == GROUP_MASTER_VIEWSHEDS:
-        return (GROUP_MASTER_VIEWSHEDS,) + LEGACY_MASTER_VIEWSHED_GROUPS
+    if group_name == GROUP_MASTER_VIEWSHEDS or group_name.startswith(GROUP_MASTER_VIEWSHEDS):
+        names = [GROUP_MASTER_VIEWSHEDS] + list(LEGACY_MASTER_VIEWSHED_GROUPS)
+        root = QgsProject.instance().layerTreeRoot()
+        for child in root.children():
+            if not hasattr(child, "name"):
+                continue
+            name = child.name()
+            if name.startswith(GROUP_MASTER_VIEWSHEDS) and name not in names:
+                names.append(name)
+        return tuple(names)
     return (group_name,)
 
 
