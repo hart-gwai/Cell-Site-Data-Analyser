@@ -4,7 +4,7 @@ PyQt5 dialog: Prepare → Master Viewsheds → Analysis.
 """
 
 from qgis.PyQt import sip
-from qgis.PyQt.QtCore import pyqtSlot
+from qgis.PyQt.QtCore import QTimer, pyqtSlot
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -45,6 +45,9 @@ class TAArcViewshedDialog(QDialog):
         self._raster_task = None
         self._step2_running = False
         self._step2_cancel_requested = False
+        self._step2_state = None
+        self._step2_plan = None
+        self._step2_timer_active = False
 
         self.setWindowTitle("Cell Site Data Analyser")
         self.setMinimumWidth(540)
@@ -242,10 +245,6 @@ class TAArcViewshedDialog(QDialog):
     def _on_progress(self, value):
         self.progress_bar.setValue(max(0, min(100, value)))
 
-    def _on_step2_progress(self, value):
-        self._on_progress(value)
-        QgsApplication.processEvents()
-
     @pyqtSlot()
     def _on_cancel_step2(self):
         if not self._step2_running:
@@ -253,7 +252,81 @@ class TAArcViewshedDialog(QDialog):
         self._step2_cancel_requested = True
         self.btn_cancel.setEnabled(False)
         self.progress_label.setText("Cancelling after current tower finishes…")
-        QgsApplication.processEvents()
+
+    def _step2_cleanup(self):
+        self._step2_running = False
+        self._step2_cancel_requested = False
+        self._step2_timer_active = False
+        self._step2_state = None
+        self.progress_label.setText("")
+        self._set_busy(False)
+        self.progress_bar.setValue(100)
+
+    def _show_step2_success(self, plan):
+        count = len(self.engine.master_viewshed_paths)
+        skipped = getattr(self.engine, "skipped_master_viewsheds", [])
+        skip_note = ""
+        if skipped:
+            skip_note = (
+                f"\n\nSkipped {len(skipped)} tower(s):\n"
+                + "\n".join(f"  • {name}" for name, _ in skipped[:8])
+            )
+            if len(skipped) > 8:
+                skip_note += f"\n  …and {len(skipped) - 8} more (see QGIS log)"
+
+        folder = self.engine.master_viewshed_output_dir or GROUP_MASTER_VIEWSHEDS
+        QMessageBox.information(
+            self,
+            "Master Viewsheds Updated",
+            f"{plan['summary']}\n"
+            f"Active masters: {count}\n\n"
+            f"Folder: {folder}\n"
+            f"Layer group: {GROUP_MASTER_VIEWSHEDS}"
+            f"{skip_note}",
+        )
+
+    @pyqtSlot()
+    def _step2_build_next(self):
+        if not self._step2_running or self._step2_state is None:
+            return
+
+        status = "continue"
+        try:
+            status, progress = self.engine.build_next_master_viewshed(
+                self._step2_state,
+                cancel_fn=self._step2_cancel_requested_fn,
+            )
+            self._on_progress(progress)
+
+            if status == "continue":
+                QTimer.singleShot(0, self._step2_build_next)
+                return
+
+            plan = self._step2_plan or {}
+            if status == "cancelled":
+                count = len(self.engine.master_viewshed_paths)
+                QMessageBox.information(
+                    self,
+                    "Master Viewshed Generation Cancelled",
+                    f"Stopped after the current tower finished.\n\n"
+                    f"{plan.get('summary', 'sync complete')}\n"
+                    f"Masters available now: {count}\n\n"
+                    "Re-run Step 2 later to build any remaining towers.",
+                )
+            elif status == "failed":
+                QMessageBox.critical(
+                    self,
+                    "Step 2 Failed",
+                    "Master viewshed generation did not complete. Check the QGIS message log.",
+                )
+            else:
+                self._show_step2_success(plan)
+        except Exception as exc:
+            self._log(str(exc), Qgis.Critical)
+            QMessageBox.critical(self, "Step 2 Failed", str(exc))
+        finally:
+            if status != "continue":
+                self._step2_cleanup()
 
     @pyqtSlot()
     def _open_prepare_cell_site_data(self):
@@ -366,68 +439,22 @@ class TAArcViewshedDialog(QDialog):
 
             self._set_busy(True, cancellable=True)
             self.progress_label.setText("Syncing Master Viewsheds…")
-            QgsApplication.processEvents()
-
-            success = self.engine.sync_master_viewsheds(
+            self._step2_plan = plan
+            self._step2_state = self.engine.begin_master_viewshed_sync(
                 sites_layer,
                 dem_layer,
-                progress_callback=self._on_step2_progress,
-                cancel_fn=self._step2_cancel_requested_fn,
                 suffix=suffix,
                 force_rebuild=force_rebuild,
                 plan=plan,
             )
-
-            if self._step2_cancel_requested and not success:
-                count = len(self.engine.master_viewshed_paths)
-                QMessageBox.information(
-                    self,
-                    "Master Viewshed Generation Cancelled",
-                    f"Stopped after the current tower finished.\n\n"
-                    f"{plan['summary']}\n"
-                    f"Masters available now: {count}\n\n"
-                    "Re-run Step 2 later to build any remaining towers.",
-                )
-                return
-
-            if not success:
-                QMessageBox.critical(
-                    self,
-                    "Step 2 Failed",
-                    "Master viewshed generation did not complete. Check the QGIS message log.",
-                )
-                return
-
-            count = len(self.engine.master_viewshed_paths)
-            skipped = getattr(self.engine, "skipped_master_viewsheds", [])
-            skip_note = ""
-            if skipped:
-                skip_note = (
-                    f"\n\nSkipped {len(skipped)} tower(s):\n"
-                    + "\n".join(f"  • {name}" for name, _ in skipped[:8])
-                )
-                if len(skipped) > 8:
-                    skip_note += f"\n  …and {len(skipped) - 8} more (see QGIS log)"
-
-            folder = self.engine.master_viewshed_output_dir or GROUP_MASTER_VIEWSHEDS
-            QMessageBox.information(
-                self,
-                "Master Viewsheds Updated",
-                f"{plan['summary']}\n"
-                f"Active masters: {count}\n\n"
-                f"Folder: {folder}\n"
-                f"Layer group: {GROUP_MASTER_VIEWSHEDS}"
-                f"{skip_note}",
-            )
+            self._step2_timer_active = True
+            QTimer.singleShot(0, self._step2_build_next)
         except Exception as exc:
             self._log(str(exc), Qgis.Critical)
             QMessageBox.critical(self, "Step 2 Failed", str(exc))
         finally:
-            self._step2_running = False
-            self._step2_cancel_requested = False
-            self.progress_label.setText("")
-            self._set_busy(False)
-            self.progress_bar.setValue(100)
+            if not self._step2_timer_active:
+                self._step2_cleanup()
 
     def _find_polygon_layers(self, suffix):
         ta_polygons_layer = None

@@ -2407,20 +2407,18 @@ class TAArcViewshedEngine:
         )
         return viewshed_path
 
-    def sync_master_viewsheds(
+    def begin_master_viewshed_sync(
         self,
         sites_layer,
         dem_layer,
-        progress_callback=None,
-        cancel_fn=None,
         suffix="",
         force_rebuild=False,
         plan=None,
     ):
         """
-        Keep reusable masters, rebuild invalidated ones, and generate new sites.
+        Prepare master viewshed sync: validate inputs and register kept towers.
 
-        Writes a manifest next to the shared project Master Viewshed folder.
+        Returns a state dict for build_next_master_viewshed().
         """
         self.skipped_master_viewsheds = []
         output_dir = self._master_viewshed_output_dir()
@@ -2448,7 +2446,6 @@ class TAArcViewshedEngine:
         paths = {}
         manifest_towers = {}
 
-        # Keep existing coverage; re-home layers into the shared Master Viewshed group.
         for item in plan["keep"]:
             tower = item["tower"]
             path = os.path.normpath(item["path"])
@@ -2474,65 +2471,45 @@ class TAArcViewshedEngine:
             )
 
         to_build = list(plan["rebuild"]) + list(plan["new"])
-        total = len(to_build) or 1
-        for idx, item in enumerate(to_build):
-            if cancel_fn and cancel_fn():
-                self.master_viewshed_paths = dict(paths)
-                if manifest_towers:
-                    self._write_master_manifest(output_dir, dem_id, manifest_towers)
-                self.log(
-                    f"Master viewshed generation cancelled after {len(manifest_towers)} "
-                    f"tower(s); {total - idx} remaining.",
-                    Qgis.Warning,
-                )
-                return False
-            if progress_callback:
-                progress_callback(int(100 * idx / total))
+        return {
+            "sites_layer": sites_layer,
+            "dem_layer": dem_layer,
+            "sites_crs": sites_crs,
+            "dem_crs": dem_crs,
+            "output_dir": output_dir,
+            "group_name": group_name,
+            "dem_id": dem_id,
+            "paths": paths,
+            "manifest_towers": manifest_towers,
+            "to_build": to_build,
+            "index": 0,
+            "total": len(to_build) or 1,
+        }
 
-            tower = item["tower"]
-            if item["max_radius"] <= 0:
-                self.skipped_master_viewsheds.append(
-                    (tower, f"invalid max_radius {item['max_radius']}")
-                )
-                self.log(
-                    f"Skipping tower '{tower}': invalid max_radius {item['max_radius']}.",
-                    Qgis.Warning,
-                )
-                continue
+    def _cancel_master_viewshed_sync(self, state):
+        idx = state["index"]
+        total = state["total"]
+        self.master_viewshed_paths = dict(state["paths"])
+        manifest_towers = state["manifest_towers"]
+        if manifest_towers:
+            self._write_master_manifest(
+                state["output_dir"], state["dem_id"], manifest_towers
+            )
+        self.log(
+            f"Master viewshed generation cancelled after {len(manifest_towers)} "
+            f"tower(s); {total - idx} remaining.",
+            Qgis.Warning,
+        )
+        return False
 
-            try:
-                viewshed_path = self._generate_one_master_viewshed(
-                    item,
-                    dem_layer,
-                    sites_crs,
-                    output_dir,
-                    group_name,
-                    dem_crs=dem_crs,
-                )
-            except Exception as exc:
-                self.skipped_master_viewsheds.append((tower, str(exc)))
-                self.log(
-                    f"Skipping tower '{tower}' "
-                    f"(RADIUS_IN={item['min_radius']}, RADIUS_OBS={item['max_radius']}): {exc}",
-                    Qgis.Warning,
-                )
-                continue
-
-            paths[tower] = viewshed_path
-            manifest_towers[tower] = {
-                "path": viewshed_path,
-                "file_stem": item["file_stem"],
-                "min_radius": item["min_radius"],
-                "max_radius": item["max_radius"],
-                "observer_height": item["observer_height"],
-                "dem_id": dem_id,
-            }
-
-        if progress_callback:
-            progress_callback(100)
+    def _finalize_master_viewshed_sync(self, state):
+        paths = state["paths"]
+        manifest_towers = state["manifest_towers"]
+        output_dir = state["output_dir"]
+        dem_id = state["dem_id"]
+        group_name = state["group_name"]
 
         self.master_viewshed_paths = dict(paths)
-        # Preserve unused masters already in this scenario manifest.
         existing_manifest = self._load_master_manifest(output_dir)
         for tower, meta in (existing_manifest.get("towers") or {}).items():
             key = _tower_key(tower)
@@ -2574,6 +2551,115 @@ class TAArcViewshedEngine:
         self._apply_default_multicolour_symbology([group_name])
         self._hide_viewshed_group(group_name)
         return True
+
+    def build_next_master_viewshed(self, state, cancel_fn=None):
+        """
+        Build one queued master viewshed.
+
+        Returns (status, progress_percent) where status is continue, done,
+        cancelled, or failed.
+        """
+        to_build = state["to_build"]
+        idx = state["index"]
+        total = state["total"]
+
+        if idx >= len(to_build):
+            try:
+                self._finalize_master_viewshed_sync(state)
+            except RuntimeError:
+                return "failed", 100
+            return "done", 100
+
+        if cancel_fn and cancel_fn():
+            self._cancel_master_viewshed_sync(state)
+            return "cancelled", int(100 * idx / total)
+
+        progress = int(100 * idx / total)
+        item = to_build[idx]
+        state["index"] = idx + 1
+
+        tower = item["tower"]
+        if item["max_radius"] <= 0:
+            self.skipped_master_viewsheds.append(
+                (tower, f"invalid max_radius {item['max_radius']}")
+            )
+            self.log(
+                f"Skipping tower '{tower}': invalid max_radius {item['max_radius']}.",
+                Qgis.Warning,
+            )
+        else:
+            try:
+                viewshed_path = self._generate_one_master_viewshed(
+                    item,
+                    state["dem_layer"],
+                    state["sites_crs"],
+                    state["output_dir"],
+                    state["group_name"],
+                    dem_crs=state["dem_crs"],
+                )
+            except Exception as exc:
+                self.skipped_master_viewsheds.append((tower, str(exc)))
+                self.log(
+                    f"Skipping tower '{tower}' "
+                    f"(RADIUS_IN={item['min_radius']}, RADIUS_OBS={item['max_radius']}): {exc}",
+                    Qgis.Warning,
+                )
+            else:
+                state["paths"][tower] = viewshed_path
+                state["manifest_towers"][tower] = {
+                    "path": viewshed_path,
+                    "file_stem": item["file_stem"],
+                    "min_radius": item["min_radius"],
+                    "max_radius": item["max_radius"],
+                    "observer_height": item["observer_height"],
+                    "dem_id": state["dem_id"],
+                }
+
+        if state["index"] >= len(to_build):
+            try:
+                self._finalize_master_viewshed_sync(state)
+            except RuntimeError:
+                return "failed", 100
+            return "done", 100
+        return "continue", progress
+
+    def sync_master_viewsheds(
+        self,
+        sites_layer,
+        dem_layer,
+        progress_callback=None,
+        cancel_fn=None,
+        suffix="",
+        force_rebuild=False,
+        plan=None,
+    ):
+        """
+        Keep reusable masters, rebuild invalidated ones, and generate new sites.
+
+        Writes a manifest next to the shared project Master Viewshed folder.
+        """
+        state = self.begin_master_viewshed_sync(
+            sites_layer,
+            dem_layer,
+            suffix=suffix,
+            force_rebuild=force_rebuild,
+            plan=plan,
+        )
+        if not state["to_build"]:
+            try:
+                self._finalize_master_viewshed_sync(state)
+            except RuntimeError:
+                return False
+            if progress_callback:
+                progress_callback(100)
+            return True
+
+        status = "continue"
+        while status == "continue":
+            status, progress = self.build_next_master_viewshed(state, cancel_fn=cancel_fn)
+            if progress_callback:
+                progress_callback(progress)
+        return status == "done"
 
     def generate_master_viewsheds(
         self,
