@@ -13,6 +13,7 @@ import os
 import re
 import traceback
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import processing
@@ -27,13 +28,14 @@ from qgis.core import (
     QgsMapLayerType,
     QgsMessageLog,
     QgsPointXY,
+    QgsProcessingFeedback,
     QgsProject,
     QgsRasterLayer,
     QgsTask,
     QgsVectorLayer,
     QgsWkbTypes,
 )
-from qgis.PyQt.QtCore import QVariant
+from qgis.PyQt.QtCore import QEventLoop, QVariant
 
 LOG_TAG = "TA Arc Viewshed Analysis"
 
@@ -113,6 +115,27 @@ def _safe_file_stem(value, fallback="site"):
     stem = re.sub(r"[^\w.-]+", "_", str(value).strip())
     stem = stem.strip("._")
     return (stem[:100] if stem else fallback)
+
+
+@contextmanager
+def _block_project_signals():
+    """Batch legend/project updates to reduce UI flicker during layer churn."""
+    project = QgsProject.instance()
+    project.blockSignals(True)
+    try:
+        yield
+    finally:
+        project.blockSignals(False)
+
+
+class _RepaintFeedback(QgsProcessingFeedback):
+    """Allow the UI thread to repaint while processing algorithms run."""
+
+    def setProgress(self, progress):
+        super().setProgress(progress)
+        QgsApplication.processEvents(
+            QEventLoop.ExcludeUserInputEvents | QEventLoop.ExcludeSocketNotifiers
+        )
 
 
 def _dem_fingerprint(dem_layer):
@@ -2306,8 +2329,10 @@ class TAArcViewshedEngine:
         viewshed_path = os.path.normpath(
             os.path.join(output_dir, f"{file_stem}_viewshed.tif")
         )
-        self._remove_output_files(viewshed_path)
-        self._remove_raster_layers_named(f"{VIEWSHED_LAYER_PREFIX}{tower}")
+        feedback = _RepaintFeedback()
+        with _block_project_signals():
+            self._remove_output_files(viewshed_path)
+            self._remove_raster_layers_named(f"{VIEWSHED_LAYER_PREFIX}{tower}")
 
         self._log_tower_dem_diagnostics(feat, dem_layer, tower, sites_crs)
 
@@ -2355,6 +2380,7 @@ class TAArcViewshedEngine:
                 vp_result = processing.run(
                     "visibility:createviewpoints",
                     create_params,
+                    feedback=feedback,
                 )
 
                 candidate = self._load_processing_layer(
@@ -2385,6 +2411,7 @@ class TAArcViewshedEngine:
                 "USE_CURVATURE": False,
                 "REFRACTION": 0.13,
             },
+            feedback=feedback,
         )
 
         if not os.path.isfile(viewshed_path):
@@ -2398,12 +2425,13 @@ class TAArcViewshedEngine:
                 Qgis.Warning,
             )
 
-        self._add_raster_to_project(
-            viewshed_path,
-            f"{VIEWSHED_LAYER_PREFIX}{tower}",
-            group_name,
-            crs=dem_crs,
-        )
+        with _block_project_signals():
+            self._add_raster_to_project(
+                viewshed_path,
+                f"{VIEWSHED_LAYER_PREFIX}{tower}",
+                group_name,
+                crs=dem_crs,
+            )
         self.log(
             f"Master viewshed for {tower}: RADIUS_IN={min_radius}, RADIUS_OBS={max_radius}"
         )
@@ -2448,29 +2476,30 @@ class TAArcViewshedEngine:
         paths = {}
         manifest_towers = {}
 
-        for item in plan["keep"]:
-            tower = item["tower"]
-            path = os.path.normpath(item["path"])
-            paths[tower] = path
-            layer_name = f"{VIEWSHED_LAYER_PREFIX}{tower}"
-            self._remove_raster_layers_named(layer_name)
-            self._add_raster_to_project(path, layer_name, group_name, crs=dem_crs)
-            stored = item.get("stored") or {}
-            manifest_towers[tower] = {
-                "path": path,
-                "file_stem": item["file_stem"],
-                "min_radius": float(stored.get("min_radius", item["min_radius"])),
-                "max_radius": float(stored.get("max_radius", item["max_radius"])),
-                "observer_height": float(
-                    stored.get("observer_height", item["observer_height"])
-                ),
-                "dem_id": stored.get("dem_id") or dem_id,
-            }
-            self.log(
-                f"Keeping master viewshed for {tower} "
-                f"(stored max={manifest_towers[tower]['max_radius']}, "
-                f"needed max={item['max_radius']})"
-            )
+        with _block_project_signals():
+            for item in plan["keep"]:
+                tower = item["tower"]
+                path = os.path.normpath(item["path"])
+                paths[tower] = path
+                layer_name = f"{VIEWSHED_LAYER_PREFIX}{tower}"
+                self._remove_raster_layers_named(layer_name)
+                self._add_raster_to_project(path, layer_name, group_name, crs=dem_crs)
+                stored = item.get("stored") or {}
+                manifest_towers[tower] = {
+                    "path": path,
+                    "file_stem": item["file_stem"],
+                    "min_radius": float(stored.get("min_radius", item["min_radius"])),
+                    "max_radius": float(stored.get("max_radius", item["max_radius"])),
+                    "observer_height": float(
+                        stored.get("observer_height", item["observer_height"])
+                    ),
+                    "dem_id": stored.get("dem_id") or dem_id,
+                }
+                self.log(
+                    f"Keeping master viewshed for {tower} "
+                    f"(stored max={manifest_towers[tower]['max_radius']}, "
+                    f"needed max={item['max_radius']})"
+                )
 
         to_build = list(plan["rebuild"]) + list(plan["new"])
         return {

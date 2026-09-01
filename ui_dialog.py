@@ -4,7 +4,7 @@ PyQt5 dialog: Prepare → Master Viewsheds → Analysis.
 """
 
 from qgis.PyQt import sip
-from qgis.PyQt.QtCore import QTimer, pyqtSlot
+from qgis.PyQt.QtCore import QTimer, pyqtSlot, Qt, QEventLoop
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -48,6 +48,8 @@ class TAArcViewshedDialog(QDialog):
         self._step2_state = None
         self._step2_plan = None
         self._step2_timer_active = False
+        self._step2_canvas_frozen = False
+        self._step2_had_on_top = False
 
         self.setWindowTitle("Cell Site Data Analyser")
         self.setMinimumWidth(540)
@@ -241,6 +243,49 @@ class TAArcViewshedDialog(QDialog):
     def _step2_cancel_requested_fn(self):
         return self._step2_cancel_requested
 
+    def _pulse_dialog_repaint(self):
+        """Keep the modeless dialog painted while long work runs on the UI thread."""
+        self.raise_()
+        self.activateWindow()
+        QgsApplication.processEvents(
+            QEventLoop.ExcludeUserInputEvents | QEventLoop.ExcludeSocketNotifiers
+        )
+
+    def _set_step2_map_canvas_frozen(self, frozen):
+        if frozen == self._step2_canvas_frozen:
+            return
+        try:
+            canvas = self.iface.mapCanvas()
+            if frozen:
+                canvas.freeze(True)
+            else:
+                canvas.freeze(False)
+                canvas.refresh()
+        except Exception:
+            pass
+        self._step2_canvas_frozen = frozen
+
+    def _set_step2_dialog_pinned(self, pinned):
+        has_on_top = bool(self.windowFlags() & Qt.WindowStaysOnTopHint)
+        if pinned:
+            self._step2_had_on_top = has_on_top
+            if not has_on_top:
+                self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+                self.show()
+        elif not self._step2_had_on_top and has_on_top:
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
+            self.show()
+
+    def _step2_enter_busy_ui(self):
+        self._set_step2_map_canvas_frozen(True)
+        self._set_step2_dialog_pinned(True)
+        self._pulse_dialog_repaint()
+
+    def _step2_leave_busy_ui(self):
+        self._set_step2_dialog_pinned(False)
+        self._set_step2_map_canvas_frozen(False)
+        self._pulse_dialog_repaint()
+
     @pyqtSlot(int)
     def _on_progress(self, value):
         self.progress_bar.setValue(max(0, min(100, value)))
@@ -258,6 +303,7 @@ class TAArcViewshedDialog(QDialog):
         self._step2_cancel_requested = False
         self._step2_timer_active = False
         self._step2_state = None
+        self._step2_leave_busy_ui()
         self.progress_label.setText("")
         self._set_busy(False)
         self.progress_bar.setValue(100)
@@ -290,6 +336,7 @@ class TAArcViewshedDialog(QDialog):
         if not self._step2_running or self._step2_state is None:
             return
 
+        self._pulse_dialog_repaint()
         status = "continue"
         try:
             status, progress = self.engine.build_next_master_viewshed(
@@ -297,6 +344,7 @@ class TAArcViewshedDialog(QDialog):
                 cancel_fn=self._step2_cancel_requested_fn,
             )
             self._on_progress(progress)
+            self._pulse_dialog_repaint()
 
             if status == "continue":
                 QTimer.singleShot(0, self._step2_build_next)
@@ -407,6 +455,7 @@ class TAArcViewshedDialog(QDialog):
         self.progress_bar.setValue(0)
 
         try:
+            self._step2_enter_busy_ui()
             sites_layer = self._extract_sites(ping_layer, dem_layer, suffix)
 
             plan = self.engine.plan_master_viewshed_sync(
@@ -420,7 +469,7 @@ class TAArcViewshedDialog(QDialog):
             needed = len(plan["rebuild"]) + len(plan["new"])
             if needed == 0 and not force_rebuild:
                 self.progress_label.setText("Registering existing Master Viewsheds...")
-                QgsApplication.processEvents()
+                self._pulse_dialog_repaint()
                 self.engine.sync_master_viewsheds(
                     sites_layer,
                     dem_layer,

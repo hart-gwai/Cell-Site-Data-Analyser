@@ -159,8 +159,9 @@ class TAArcViewshedAnalysisPlugin:
 
     def run(self):
         if self.dialog is None:
-            self.dialog = TAArcViewshedDialog(self.iface, self.iface.mainWindow())
+            self.dialog = TAArcViewshedDialog(self.iface, parent=None)
             self.dialog.setWindowModality(Qt.NonModal)
+            self.dialog.setWindowFlag(Qt.Window, True)
 
         self.dialog.show()
         self.dialog.raise_()
