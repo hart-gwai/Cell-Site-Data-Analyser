@@ -7,6 +7,7 @@ import os
 import re
 from qgis.PyQt.QtCore import pyqtSlot, Qt
 from qgis.PyQt.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -244,8 +245,12 @@ class CsvPrepDialog(QDialog):
         self.radio_obs_no_data = QRadioButton(
             "2) No observer height data (use DEM elevation at each ping)"
         )
+        self.obs_mode_group = QButtonGroup(self)
+        self.obs_mode_group.setExclusive(True)
+        self.obs_mode_group.addButton(self.radio_obs_data_available)
+        self.obs_mode_group.addButton(self.radio_obs_no_data)
         self.radio_obs_data_available.setChecked(True)
-        self.radio_obs_data_available.toggled.connect(self._on_observer_mode_changed)
+        self.obs_mode_group.buttonClicked.connect(self._on_observer_mode_changed)
         obs_layout.addWidget(self.radio_obs_data_available)
 
         self.obs_data_options = QWidget()
@@ -261,6 +266,10 @@ class CsvPrepDialog(QDialog):
         self.radio_obs_altitude = QRadioButton(
             "Altitude (use CSV value directly — still often labelled “height”)"
         )
+        self.obs_height_type_group = QButtonGroup(self.obs_data_options)
+        self.obs_height_type_group.setExclusive(True)
+        self.obs_height_type_group.addButton(self.radio_obs_tower)
+        self.obs_height_type_group.addButton(self.radio_obs_altitude)
         self.radio_obs_tower.setChecked(True)
         obs_data_layout.addWidget(self.radio_obs_tower)
         obs_data_layout.addWidget(self.radio_obs_altitude)
@@ -325,7 +334,7 @@ class CsvPrepDialog(QDialog):
         self.fixed_r_options.setVisible(not is_aoi)
 
     @pyqtSlot()
-    def _on_observer_mode_changed(self):
+    def _on_observer_mode_changed(self, _button=None):
         has_data = self.radio_obs_data_available.isChecked()
         self.obs_data_options.setVisible(has_data)
 
