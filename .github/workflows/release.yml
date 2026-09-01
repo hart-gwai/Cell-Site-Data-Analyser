@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build QGIS plugin zip
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          PLUGIN_DIR="cell_site_data_analyser"
+          STAGING="/tmp/${PLUGIN_DIR}"
+          mkdir -p "${STAGING}/icons"
+          cp __init__.py plugin.py logic_engine.py ui_dialog.py \
+            csv_prep_dialog.py csv_prep_engine.py symbology_dialog.py \
+            symbology_engine.py temporal_dialog.py temporal_engine.py \
+            metadata.txt README.md "${STAGING}/"
+          cp icons/*.svg "${STAGING}/icons/"
+          mkdir -p dist
+          (cd /tmp && zip -r "${GITHUB_WORKSPACE}/dist/Cell_Site_Data_Analyser_v${VERSION}.zip" "${PLUGIN_DIR}")
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Stable Release v${{ steps.version.outputs.version }}
+          body: |
+            ## Install
+
+            1. Download **`Cell_Site_Data_Analyser_v${{ steps.version.outputs.version }}.zip`** below.
+            2. In QGIS: **Plugins → Manage and Install Plugins → Install from ZIP**.
+            3. Select the downloaded zip and enable **Cell Site Data Analyser**.
+
+            ## Requirements
+
+            - QGIS 3.22 or newer
+            - [**Visibility Analysis**](https://plugins.qgis.org/plugins/ViewshedAnalysis/) plugin (required dependency)
+            - Projected DEM in metres (e.g. EPSG:2326)
+
+            ## Manual install
+
+            Extract the zip and copy the `cell_site_data_analyser` folder into your QGIS profile plugins directory, then enable it under **Installed** plugins.
+          files: dist/Cell_Site_Data_Analyser_v${{ steps.version.outputs.version }}.zip
+          generate_release_notes: true
