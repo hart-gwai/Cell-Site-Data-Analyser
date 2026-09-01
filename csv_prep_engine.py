@@ -347,7 +347,47 @@ def _format_timestamp(value):
         y, mo, d = (int(date_match.group(i)) for i in range(1, 4))
         return QDate(y, mo, d).toString("yyyy-MM-dd")
 
+    dt = _parse_timestamp_text(text)
+    if dt is not None:
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
     return text
+
+
+def _parse_timestamp_text(text):
+    """Parse common CSV / QGIS timestamp strings to a datetime."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+        "%Y-%m-%d",
+    ):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _format_timestamp_for_legend(value):
+    """Normalize timestamps for legend subgroup labels (minute precision when exact)."""
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        dt = _parse_timestamp_text(str(value or "").strip())
+        if dt is None:
+            return str(value or "").strip()
+    if dt.second == 0 and dt.microsecond == 0:
+        return dt.strftime("%Y-%m-%d %H:%M")
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _parse_sample_result(result):
@@ -674,18 +714,17 @@ class CsvPrepEngine:
             end_az = feat[OUT_END_AZ]
             timestamp_str = feat[OUT_TIMESTAMP]
 
-            # Parse and floor timestamp
-            if not timestamp_str:
-                binned_ts = ""
+            dt = _parse_timestamp_text(timestamp_str)
+            if dt is None:
+                binned_ts = timestamp_str
             else:
-                try:
-                    dt = datetime.strptime(timestamp_str, "%Y-%m-%d %H:%M:%S")
-                    # Floor to nearest bin_minutes
-                    minute_offset = dt.minute % bin_minutes
-                    floored_dt = dt - timedelta(minutes=minute_offset, seconds=dt.second, microseconds=dt.microsecond)
-                    binned_ts = floored_dt.strftime("%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    binned_ts = timestamp_str
+                minute_offset = dt.minute % bin_minutes if bin_minutes else 0
+                floored_dt = dt - timedelta(
+                    minutes=minute_offset,
+                    seconds=dt.second,
+                    microseconds=dt.microsecond,
+                )
+                binned_ts = floored_dt.strftime("%Y-%m-%d %H:%M")
 
             group_key = (tower, binned_ts, start_az, end_az)
             grouped[group_key].append(feat)
@@ -961,6 +1000,11 @@ class CsvPrepEngine:
         saved_layer = QgsVectorLayer(output_path, layer_name, "ogr")
         if not saved_layer.isValid():
             raise RuntimeError(f"Failed to load saved prepared ping layer: {output_path}")
+
+        saved_layer.setCustomProperty(
+            "cell_site_analyser/time_bin_minutes",
+            int(time_bin_minutes or 0),
+        )
 
         QgsProject.instance().addMapLayer(saved_layer, False)
         QgsProject.instance().layerTreeRoot().insertLayer(0, saved_layer)

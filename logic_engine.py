@@ -13,7 +13,7 @@ import os
 import re
 import traceback
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import processing
 from qgis.core import (
@@ -479,10 +479,118 @@ def _compress_viewshed_file_in_place(path):
 
 def _timestamp_subgroup_key(timestamp):
     """Legend subgroup from the pocket timestamp (first value if merged)."""
-    raw = str(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    from .csv_prep_engine import _format_timestamp_for_legend
+
+    raw = str(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M"))
     if "|" in raw:
         raw = raw.split("|", 1)[0].strip()
-    return _safe_group_name(raw)
+    return _safe_group_name(_format_timestamp_for_legend(raw))
+
+
+def _timestamp_to_datetime(value):
+    from .csv_prep_engine import _parse_timestamp_text
+
+    return _parse_timestamp_text(str(value or "").strip())
+
+
+def _time_bin_minutes_from_layer(layer):
+    if layer is None:
+        return 1
+    raw = layer.customProperty("cell_site_analyser/time_bin_minutes")
+    if raw in (None, "", 0, "0"):
+        return 1
+    try:
+        minutes = int(float(raw))
+    except (TypeError, ValueError):
+        return 1
+    return max(1, minutes)
+
+
+def _parse_flexible_date(date_part):
+    """Parse ISO or D/M/Y legend date parts with optional zero padding."""
+    text = str(date_part or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").date()
+        except ValueError:
+            return None
+    match = re.fullmatch(r"(\d{1,2})[-_/](\d{1,2})[-_/](\d{4})", text)
+    if match:
+        day, month, year = (int(match.group(i)) for i in (1, 2, 3))
+        try:
+            return datetime(year, month, day).date()
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_flexible_time(time_part):
+    """Parse HH:MM or HH:MM:SS from a legend time token."""
+    text = str(time_part or "").strip().replace("_", ":")
+    if not text:
+        return None
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            return datetime.strptime(text, fmt).time()
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_datetime_token(token):
+    """Parse one date/time token from a legend label."""
+    text = str(token or "").strip()
+    if not text:
+        return None
+
+    if " " in text:
+        date_part, time_part = text.split(" ", 1)
+    else:
+        date_part = text
+        time_part = None
+
+    date_value = _parse_flexible_date(date_part)
+    if date_value is None:
+        return None
+    if time_part is None:
+        return datetime.combine(date_value, datetime.min.time())
+
+    time_value = _parse_flexible_time(time_part)
+    if time_value is None:
+        return None
+    return datetime.combine(date_value, time_value)
+
+
+def _parse_label_datetime_range(text):
+    """Parse start/end datetimes from a same-day or cross-day range label."""
+    date_token = r"\d{1,2}[-_/]\d{1,2}[-_/]\d{4}|\d{4}-\d{2}-\d{2}"
+    time_token = r"\d{1,2}[_:]\d{1,2}(?:[_:]\d{1,2})?"
+    range_patterns = (
+        (
+            rf"^({date_token})\s+({time_token})-({time_token})$",
+            "same_day",
+        ),
+        (
+            rf"^({date_token})\s+({time_token})-({date_token})\s+({time_token})$",
+            "cross_day",
+        ),
+    )
+    for pattern, mode in range_patterns:
+        match = re.match(pattern, text)
+        if not match:
+            continue
+        groups = match.groups()
+        if mode == "same_day":
+            start = _parse_datetime_token(f"{groups[0]} {groups[1]}")
+            end = _parse_datetime_token(f"{groups[0]} {groups[2]}")
+        else:
+            start = _parse_datetime_token(f"{groups[0]} {groups[1]}")
+            end = _parse_datetime_token(f"{groups[2]} {groups[3]}")
+        if start and end:
+            return [start, end]
+    return []
 
 
 def _extract_timestamp_sort_start(label):
@@ -491,25 +599,69 @@ def _extract_timestamp_sort_start(label):
 
     Handles single timestamps, same-day ranges (18_48_00-18_53_00), and
     cross-day rolling-window ranges (2026-07-17 23_50_00-2026-07-18 00_05_00).
+    Also supports DD_MM_YYYY labels produced when ping timestamps use slashes.
     """
     text = str(label or "").strip()
     if not text:
         return None
+    dts = _parse_datetimes_from_label(label)
+    return dts[0] if dts else None
+
+
+def _parse_datetimes_from_label(label):
+    """Return ordered list of datetimes parsed from a legend timestamp label."""
+    text = str(label or "").strip()
+    if not text:
+        return []
     if COMBINED_EMPTY_SUBGROUP_SUFFIX in text:
         text = text.split(COMBINED_EMPTY_SUBGROUP_SUFFIX, 1)[0].strip()
-    match = re.search(
-        r"(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}[:_]\d{2}(?:[:_]\d{2})?)?)",
+
+    ranged = _parse_label_datetime_range(text)
+    if ranged:
+        return ranged
+
+    matches = re.findall(
+        r"\d{4}-\d{2}-\d{2}(?:[ T]\d{1,2}[:_]\d{1,2}(?:[:_]\d{1,2})?)?",
         text,
     )
-    if not match:
-        return None
-    date_str = match.group(1).replace("_", ":")
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(date_str, fmt)
-        except ValueError:
-            continue
-    return None
+    matches.extend(
+        re.findall(
+            r"\d{1,2}[-_/]\d{1,2}[-_/]\d{4}(?:[ T]\d{1,2}[:_]\d{1,2}(?:[:_]\d{1,2})?)?",
+            text,
+        )
+    )
+    parsed = []
+    for token in matches:
+        dt = _parse_datetime_token(token)
+        if dt is not None:
+            parsed.append(dt)
+    return parsed
+
+
+def parse_timestamp_label_range(label):
+    """
+    Parse a Combined Viewshed subgroup label into start/end datetimes.
+
+    Returns (start_dt, end_dt, display_text) or (None, None, label) when not parseable.
+    """
+    dts = _parse_datetimes_from_label(label)
+    text = str(label or "").strip()
+    if COMBINED_EMPTY_SUBGROUP_SUFFIX in text:
+        text = text.split(COMBINED_EMPTY_SUBGROUP_SUFFIX, 1)[0].strip()
+    if not dts:
+        return None, None, text or "Unknown"
+    start = dts[0]
+    end = dts[-1]
+    if len(dts) == 1:
+        end = start
+    if start == end:
+        display = start.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        display = (
+            f"{start.strftime('%Y-%m-%d %H:%M:%S')} – "
+            f"{end.strftime('%Y-%m-%d %H:%M:%S')}"
+        )
+    return start, end, display
 
 
 def _timestamp_sort_key(label):
@@ -2487,27 +2639,41 @@ class TAArcViewshedEngine:
         )
         return plan
 
-    def _apply_rolling_window_to_arcs(self, arcs, rolling_window):
+    def _apply_rolling_window_to_arcs(self, arcs, rolling_window, ping_layer=None):
         """
         Group arcs by sequential timestamps, applying a rolling window
         (e.g., window size 3 bins, step 1 bin) and combining arcs of the same tower.
+
+        Window size is measured in clock time using the Step 1 time-bin size.
+        A 3-bin / 1-minute setup spans three calendar minutes from each window
+        start, even when some minutes have no pings.
         """
         if not rolling_window or rolling_window.get("window_size", 1) <= 1:
             return arcs
 
-        window_size = rolling_window["window_size"]
-        step_size = rolling_window["step_size"]
+        from .csv_prep_engine import _format_timestamp_for_legend
+
+        window_size = int(rolling_window["window_size"])
+        step_size = max(1, int(rolling_window["step_size"]))
+        bin_minutes = int(rolling_window.get("bin_minutes") or 0)
+        if bin_minutes <= 0:
+            bin_minutes = _time_bin_minutes_from_layer(ping_layer)
 
         unique_times = sorted(
             {str(arc.get("timestamp") or "").strip() or "Unknown" for arc in arcs},
             key=_timestamp_sort_key,
         )
+        parsed_times = []
+        for ts in unique_times:
+            dt = _timestamp_to_datetime(ts)
+            if dt is not None:
+                parsed_times.append((ts, dt))
 
-        if len(unique_times) < window_size:
-            self.log(
-                f"Rolling window size ({window_size}) is larger than unique timestamps ({len(unique_times)}). Using full range.",
-                Qgis.Warning,
-            )
+        if not parsed_times:
+            return arcs
+
+        window_duration = timedelta(minutes=bin_minutes * max(window_size - 1, 0))
+        step_duration = timedelta(minutes=bin_minutes * step_size)
 
         arcs_by_time = defaultdict(list)
         for arc in arcs:
@@ -2516,19 +2682,19 @@ class TAArcViewshedEngine:
 
         rolled_arcs = []
         i = 0
-        while i < len(unique_times):
-            window_times = unique_times[i : i + window_size]
-            if not window_times:
-                break
-
-            start_t = window_times[0]
-            end_t = window_times[-1]
-            range_label = _format_timestamp_range_label(start_t, end_t)
+        while i < len(parsed_times):
+            start_t, start_dt = parsed_times[i]
+            end_dt = start_dt + window_duration
+            range_label = _format_timestamp_range_label(
+                _timestamp_subgroup_key(start_t),
+                _timestamp_subgroup_key(_format_timestamp_for_legend(end_dt)),
+            )
 
             window_arcs_by_tower = defaultdict(list)
-            for t in window_times:
-                for arc in arcs_by_time[t]:
-                    window_arcs_by_tower[arc["tower"]].append(arc)
+            for ts, dt in parsed_times:
+                if start_dt <= dt <= end_dt:
+                    for arc in arcs_by_time[ts]:
+                        window_arcs_by_tower[arc["tower"]].append(arc)
 
             for tower, tower_arcs in window_arcs_by_tower.items():
                 if len(tower_arcs) == 1:
@@ -2536,14 +2702,13 @@ class TAArcViewshedEngine:
                     new_arc["timestamp"] = range_label
                     rolled_arcs.append(new_arc)
                 else:
-                    # Dissolve (Union) all arcs for this tower in this time window using optimized unaryUnion
                     unique_geometries = {}
                     for arc in tower_arcs:
                         geom = arc["geometry"]
                         wkt = geom.asWkt()
                         if wkt not in unique_geometries:
                             unique_geometries[wkt] = geom
-                    
+
                     combined_geom = QgsGeometry.unaryUnion(list(unique_geometries.values()))
                     combined_geom = _repair_geometry(combined_geom)
 
@@ -2552,11 +2717,15 @@ class TAArcViewshedEngine:
                     new_arc["timestamp"] = range_label
                     rolled_arcs.append(new_arc)
 
-            i += step_size
+            target = start_dt + step_duration
+            i += 1
+            while i < len(parsed_times) and parsed_times[i][1] < target:
+                i += 1
 
         self.log(
-            f"Rolling window (size={window_size}, step={step_size}) generated {len(rolled_arcs)} "
-            f"dissolved arcs from {len(arcs)} base arcs."
+            f"Rolling window ({window_size} bin(s) x {bin_minutes} min, "
+            f"step {step_size} bin(s)) generated {len(rolled_arcs)} "
+            f"dissolved arc(s) from {len(arcs)} base arc(s)."
         )
         return rolled_arcs
 
@@ -2602,7 +2771,7 @@ class TAArcViewshedEngine:
         if not arcs:
             raise ValueError("No arc geometries could be built from ping layer.")
 
-        arcs = self._apply_rolling_window_to_arcs(arcs, rolling_window)
+        arcs = self._apply_rolling_window_to_arcs(arcs, rolling_window, ping_layer=ping_layer)
 
         arc_timestamps = sorted(
             {str(arc.get("timestamp") or "").strip() or "Unknown" for arc in arcs},

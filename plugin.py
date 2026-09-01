@@ -11,6 +11,8 @@ from qgis.PyQt.QtWidgets import QAction
 
 from .ui_dialog import TAArcViewshedDialog
 from .symbology_dialog import ViewshedSymbologyDialog
+from .temporal_dialog import CombinedViewshedTemporalDialog
+from .temporal_engine import CombinedViewshedTemporalViewer
 
 
 class TAArcViewshedAnalysisPlugin:
@@ -25,6 +27,8 @@ class TAArcViewshedAnalysisPlugin:
         self.toolbar.setObjectName("CellSiteAnalyserToolbar")
         self.dialog = None
         self.symbology_dialog = None
+        self.temporal_dialog = None
+        self.temporal_viewer = None
 
     def tr(self, message):
         return self.iface.mapCanvas().tr(message) if hasattr(self.iface.mapCanvas(), "tr") else message
@@ -82,6 +86,17 @@ class TAArcViewshedAnalysisPlugin:
             status_tip=self.tr("Apply viewshed raster symbology to layer groups"),
         )
 
+        self.add_action(
+            icon_main,
+            text=self.tr("Combined Viewshed Time Viewer"),
+            callback=self.run_temporal_viewer,
+            add_to_toolbar=False,
+            parent=self.iface.mainWindow(),
+            status_tip=self.tr(
+                "Scrub Combined Viewshed layers over time with a map timestamp label"
+            ),
+        )
+
         # Apply the main icon to the parent menu item created in the Plugins dropdown
         plugin_menu = self.iface.pluginMenu()
         if plugin_menu:
@@ -91,18 +106,53 @@ class TAArcViewshedAnalysisPlugin:
                     break
 
     def unload(self):
-        for action in self.actions:
-            self.iface.removePluginMenu(self.menu, action)
-            self.iface.removeToolBarIcon(action)
-        del self.toolbar
+        for action in list(getattr(self, "actions", [])):
+            try:
+                self.iface.removePluginMenu(self.menu, action)
+            except Exception:
+                pass
+            try:
+                self.iface.removeToolBarIcon(action)
+            except Exception:
+                pass
+        self.actions = []
 
-        if self.dialog is not None:
-            self.dialog.close()
+        toolbar = getattr(self, "toolbar", None)
+        if toolbar is not None:
+            try:
+                toolbar.setParent(None)
+                toolbar.deleteLater()
+            except (RuntimeError, AttributeError):
+                pass
+            self.toolbar = None
+
+        if getattr(self, "dialog", None) is not None:
+            try:
+                self.dialog.close()
+            except Exception:
+                pass
             self.dialog = None
 
-        if self.symbology_dialog is not None:
-            self.symbology_dialog.close()
+        if getattr(self, "symbology_dialog", None) is not None:
+            try:
+                self.symbology_dialog.close()
+            except Exception:
+                pass
             self.symbology_dialog = None
+
+        if getattr(self, "temporal_viewer", None) is not None:
+            try:
+                self.temporal_viewer.disable()
+            except Exception:
+                pass
+            self.temporal_viewer = None
+
+        if getattr(self, "temporal_dialog", None) is not None:
+            try:
+                self.temporal_dialog.close()
+            except Exception:
+                pass
+            self.temporal_dialog = None
 
     def run(self):
         if self.dialog is None:
@@ -122,3 +172,19 @@ class TAArcViewshedAnalysisPlugin:
         self.symbology_dialog.show()
         self.symbology_dialog.raise_()
         self.symbology_dialog.activateWindow()
+
+    def run_temporal_viewer(self):
+        if self.temporal_viewer is None:
+            self.temporal_viewer = CombinedViewshedTemporalViewer(self.iface)
+
+        if self.temporal_dialog is None:
+            self.temporal_dialog = CombinedViewshedTemporalDialog(
+                self.iface,
+                self.temporal_viewer,
+                self.iface.mainWindow(),
+            )
+            self.temporal_dialog.setWindowModality(Qt.NonModal)
+
+        self.temporal_dialog.show()
+        self.temporal_dialog.raise_()
+        self.temporal_dialog.activateWindow()

@@ -134,7 +134,7 @@ class TAArcViewshedDialog(QDialog):
         )
 
         self.check_rolling_window = QCheckBox(
-            "Apply rolling time window across sequential timestamps"
+            "Apply rolling time window across sequential time bins"
         )
         self.check_rolling_window.toggled.connect(self._on_rolling_toggled)
         step3_layout.addWidget(self.check_rolling_window)
@@ -146,13 +146,13 @@ class TAArcViewshedDialog(QDialog):
         self.spin_window_size.setDecimals(0)
         self.spin_window_size.setRange(1, 100)
         self.spin_window_size.setValue(3)
-        self.spin_window_size.setSuffix(" sequential timestamps")
+        self.spin_window_size.setSuffix(" bin(s)")
         rolling_form.addRow("Window Size:", self.spin_window_size)
         self.spin_step_size = QDoubleSpinBox()
         self.spin_step_size.setDecimals(0)
         self.spin_step_size.setRange(1, 100)
         self.spin_step_size.setValue(1)
-        self.spin_step_size.setSuffix(" timestamp(s) forward")
+        self.spin_step_size.setSuffix(" bin(s) forward")
         rolling_form.addRow("Step Size:", self.spin_step_size)
         step3_layout.addWidget(self.rolling_options)
         self.rolling_options.setVisible(False)
@@ -406,9 +406,11 @@ class TAArcViewshedDialog(QDialog):
 
         rolling_window_opts = None
         if self.check_rolling_window.isChecked():
+            bin_minutes = ping_layer.customProperty("cell_site_analyser/time_bin_minutes")
             rolling_window_opts = {
                 "window_size": int(self.spin_window_size.value()),
                 "step_size": int(self.spin_step_size.value()),
+                "bin_minutes": int(float(bin_minutes)) if bin_minutes not in (None, "", 0, "0") else 0,
             }
 
         try:
