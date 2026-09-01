@@ -14,7 +14,7 @@ from qgis.PyQt.QtWidgets import (
 )
 from qgis.core import Qgis, QgsMessageLog
 
-from .logic_engine import GROUP_COMBINED_VIEWSHED, LOG_TAG
+from .logic_engine import GROUP_COMBINED_VIEWSHED, GROUP_VIEWSHED_WITH_TA, LOG_TAG
 from .temporal_engine import (
     CORNER_BOTTOM_LEFT,
     CORNER_BOTTOM_RIGHT,
@@ -22,7 +22,7 @@ from .temporal_engine import (
     CORNER_TOP_LEFT,
     CORNER_TOP_RIGHT,
     CombinedViewshedTemporalViewer,
-    list_combined_viewshed_groups,
+    list_temporal_viewshed_groups,
 )
 
 
@@ -40,7 +40,7 @@ class CombinedViewshedTemporalDialog(QDialog):
         super().__init__(parent)
         self.iface = iface
         self.viewer = viewer
-        self.setWindowTitle("Combined Viewshed Time Viewer")
+        self.setWindowTitle("Viewshed Time Viewer")
         self.setMinimumWidth(460)
         self._build_ui()
         self._refresh_groups()
@@ -52,16 +52,16 @@ class CombinedViewshedTemporalDialog(QDialog):
         layout = QVBoxLayout(self)
 
         intro = QLabel(
-            "Scrub Combined Viewshed rasters with the QGIS Temporal Controller "
-            "while a timestamp label stays fixed on the map canvas. "
-            "Record the map window to create a shareable video."
+            "Scrub Viewshed arcs or Combined Viewshed rasters with the QGIS "
+            "Temporal Controller while a timestamp label stays fixed on the map "
+            "canvas. Record the map window to create a shareable video."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
         form = QFormLayout()
         self.group_combo = QComboBox()
-        form.addRow("Combined Viewshed group:", self.group_combo)
+        form.addRow("Viewshed group:", self.group_combo)
 
         self.corner_combo = QComboBox()
         for corner in CORNER_CHOICES:
@@ -99,9 +99,10 @@ class CombinedViewshedTemporalDialog(QDialog):
     def _refresh_groups(self):
         current = self.group_combo.currentData()
         self.group_combo.clear()
-        groups = list_combined_viewshed_groups()
+        groups = list_temporal_viewshed_groups()
         if not groups:
             self.group_combo.addItem(GROUP_COMBINED_VIEWSHED, GROUP_COMBINED_VIEWSHED)
+            self.group_combo.addItem(GROUP_VIEWSHED_WITH_TA, GROUP_VIEWSHED_WITH_TA)
         else:
             for name in groups:
                 self.group_combo.addItem(name, name)

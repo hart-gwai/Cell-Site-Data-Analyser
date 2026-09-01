@@ -65,9 +65,11 @@ class TAArcViewshedAnalysisPlugin:
     def initGui(self):
         icon_path_main = os.path.join(self.plugin_dir, "icons", "icon_analyser.svg")
         icon_path_symb = os.path.join(self.plugin_dir, "icons", "icon_symbology.svg")
+        icon_path_time = os.path.join(self.plugin_dir, "icons", "icon_time_viewer.svg")
         
         icon_main = QIcon(icon_path_main) if os.path.exists(icon_path_main) else QIcon()
         icon_symb = QIcon(icon_path_symb) if os.path.exists(icon_path_symb) else QIcon()
+        icon_time = QIcon(icon_path_time) if os.path.exists(icon_path_time) else QIcon()
 
         self.add_action(
             icon_main,
@@ -87,13 +89,14 @@ class TAArcViewshedAnalysisPlugin:
         )
 
         self.add_action(
-            icon_main,
-            text=self.tr("Combined Viewshed Time Viewer"),
+            icon_time,
+            text=self.tr("Viewshed Time Viewer"),
             callback=self.run_temporal_viewer,
             add_to_toolbar=False,
             parent=self.iface.mainWindow(),
             status_tip=self.tr(
-                "Scrub Combined Viewshed layers over time with a map timestamp label"
+                "Scrub Viewshed arcs and Combined Viewshed layers over time "
+                "with a map timestamp label"
             ),
         )
 

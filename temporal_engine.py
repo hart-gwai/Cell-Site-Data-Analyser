@@ -23,6 +23,7 @@ from qgis.PyQt.QtWidgets import QAction, QLabel
 from .logic_engine import (
     COMBINED_EMPTY_SUBGROUP_SUFFIX,
     GROUP_COMBINED_VIEWSHED,
+    GROUP_VIEWSHED_WITH_TA,
     LOG_TAG,
     parse_timestamp_label_range,
 )
@@ -123,8 +124,8 @@ def _resolve_entry_layer(entry):
     return _safe_raster_layer(entry.get("layer"))
 
 
-def list_combined_viewshed_groups():
-    """Return legend group names for Combined Viewshed outputs in the project."""
+def list_temporal_viewshed_groups():
+    """Return legend group names for time-scrubbable viewshed raster outputs."""
     root = QgsProject.instance().layerTreeRoot()
     names = []
     for child in root.children():
@@ -133,7 +134,22 @@ def list_combined_viewshed_groups():
         name = child.name()
         if name == GROUP_COMBINED_VIEWSHED or name.startswith(f"{GROUP_COMBINED_VIEWSHED}_"):
             names.append(name)
-    return sorted(names, key=lambda n: (n != GROUP_COMBINED_VIEWSHED, n.lower()))
+            continue
+        if name == GROUP_VIEWSHED_WITH_TA or name.startswith(f"{GROUP_VIEWSHED_WITH_TA}_"):
+            names.append(name)
+    return sorted(
+        names,
+        key=lambda n: (
+            0 if n.startswith(GROUP_VIEWSHED_WITH_TA) else 1,
+            n != GROUP_VIEWSHED_WITH_TA and n != GROUP_COMBINED_VIEWSHED,
+            n.lower(),
+        ),
+    )
+
+
+def list_combined_viewshed_groups():
+    """Backward-compatible alias for temporal group listing."""
+    return list_temporal_viewshed_groups()
 
 
 def collect_timestamped_rasters(group_name):
@@ -338,7 +354,7 @@ class CombinedViewshedTemporalViewer(QObject):
                 f"Found {len(entries)} raster(s) but none had a parseable timestamp "
                 f"subgroup label. Raster labels: {sample_text or 'none'}. "
                 f"Legend subgroups: {sample_subgroups or 'none'}. "
-                "Combined Viewshed rasters should sit inside timestamp subgroups "
+                "Viewshed rasters should sit inside timestamp subgroups "
                 "named like '2026-08-25 21_53_04', '25_08_2026 21_53_04', "
                 "or '4_10_2025 17_16-17_18'."
             )

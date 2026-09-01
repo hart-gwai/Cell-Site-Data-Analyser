@@ -234,12 +234,26 @@ class CsvPrepDialog(QDialog):
         az_layout.addLayout(arc_form)
         layout.addWidget(az_group)
 
-        # Observer Height (at bottom)
+        # Observer Height
         obs_group = QGroupBox("Observer Height")
         obs_layout = QVBoxLayout(obs_group)
+
+        self.radio_obs_data_available = QRadioButton(
+            "1) Observer height data available (map column)"
+        )
+        self.radio_obs_no_data = QRadioButton(
+            "2) No observer height data (use DEM elevation at each ping)"
+        )
+        self.radio_obs_data_available.setChecked(True)
+        self.radio_obs_data_available.toggled.connect(self._on_observer_mode_changed)
+        obs_layout.addWidget(self.radio_obs_data_available)
+
+        self.obs_data_options = QWidget()
+        obs_data_layout = QVBoxLayout(self.obs_data_options)
+        obs_data_layout.setContentsMargins(20, 0, 0, 0)
         obs_form = QFormLayout()
-        obs_form.addRow("Observer height (optional):", self.combo_observer_h)
-        obs_layout.addLayout(obs_form)
+        obs_form.addRow("Observer height column:", self.combo_observer_h)
+        obs_data_layout.addLayout(obs_form)
 
         self.radio_obs_tower = QRadioButton(
             "Tower height (metres above ground — added to DEM at each ping)"
@@ -248,13 +262,15 @@ class CsvPrepDialog(QDialog):
             "Altitude (use CSV value directly — still often labelled “height”)"
         )
         self.radio_obs_tower.setChecked(True)
-        obs_layout.addWidget(self.radio_obs_tower)
-        obs_layout.addWidget(self.radio_obs_altitude)
+        obs_data_layout.addWidget(self.radio_obs_tower)
+        obs_data_layout.addWidget(self.radio_obs_altitude)
+        obs_layout.addWidget(self.obs_data_options)
+
+        obs_layout.addWidget(self.radio_obs_no_data)
 
         dem_hint = QLabel(
-            "If the height column is not mapped, or a row is blank, the DEM "
-            "elevation at each ping is used instead. Tower-height mode requires "
-            "the DEM selected in the main window."
+            "When height data is available, blank rows still fall back to DEM at "
+            "each ping. Tower-height mode requires the DEM selected in the main window."
         )
         dem_hint.setWordWrap(True)
         obs_layout.addWidget(dem_hint)
@@ -279,6 +295,7 @@ class CsvPrepDialog(QDialog):
         self._on_arc_mode_changed()
         self._on_dist_mode_changed()
         self._on_no_ta_mode_changed()
+        self._on_observer_mode_changed()
         self._on_building_fill_changed(False)
 
     @pyqtSlot(bool)
@@ -306,6 +323,11 @@ class CsvPrepDialog(QDialog):
         is_aoi = self.radio_no_ta_aoi.isChecked()
         self.aoi_options.setVisible(is_aoi)
         self.fixed_r_options.setVisible(not is_aoi)
+
+    @pyqtSlot()
+    def _on_observer_mode_changed(self):
+        has_data = self.radio_obs_data_available.isChecked()
+        self.obs_data_options.setVisible(has_data)
 
     @pyqtSlot()
     def _on_arc_mode_changed(self):
@@ -413,7 +435,7 @@ class CsvPrepDialog(QDialog):
         return layer
 
     def _current_mapping(self):
-        return {
+        mapping = {
             "tower": self.combo_tower.currentText(),
             "min_r": self.combo_min_r.currentText(),
             "max_r": self.combo_max_r.currentText(),
@@ -423,6 +445,9 @@ class CsvPrepDialog(QDialog):
             "timestamp": self.combo_timestamp.currentText(),
             "observer_h": self.combo_observer_h.currentText(),
         }
+        if self.radio_obs_no_data.isChecked():
+            mapping["observer_h"] = NONE_CHOICE
+        return mapping
 
     @pyqtSlot()
     def _run_prepare(self):
@@ -474,7 +499,8 @@ class CsvPrepDialog(QDialog):
                 fixed_max_r=fixed_max_r,
                 observer_height_mode=(
                     OBSERVER_HEIGHT_MODE_ALTITUDE
-                    if self.radio_obs_altitude.isChecked()
+                    if self.radio_obs_data_available.isChecked()
+                    and self.radio_obs_altitude.isChecked()
                     else OBSERVER_HEIGHT_MODE_TOWER
                 ),
             )

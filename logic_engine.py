@@ -1597,10 +1597,12 @@ class TAArcViewshedEngine:
             self._add_layer_at_project_root(layer)
         return layer
 
-    def _add_layer_at_project_root(self, layer):
+    def _add_layer_at_project_root(self, layer, visible=True):
         """Add a layer at the top level of the legend, outside any group."""
         QgsProject.instance().addMapLayer(layer, False)
-        QgsProject.instance().layerTreeRoot().insertLayer(0, layer)
+        node = QgsProject.instance().layerTreeRoot().insertLayer(0, layer)
+        if node is not None and not visible:
+            node.setItemVisibilityChecked(False)
         return layer
 
     def _add_raster_to_project(self, path, layer_name, group_name=None, crs=None):
@@ -2952,7 +2954,7 @@ class TAArcViewshedEngine:
         saved_original, original_path = self._save_vector_to_gpkg(
             original_layer, original_path, ta_layer_name
         )
-        self._add_layer_at_project_root(saved_original)
+        self._add_layer_at_project_root(saved_original, visible=False)
         self.log(f"Saved original TA polygons to: {original_path}")
 
         output_path = self._cascade_polygons_output_path(suffix)
@@ -2977,7 +2979,7 @@ class TAArcViewshedEngine:
                 f"loaded {loaded_count} from {output_path}."
             )
 
-        self._add_layer_at_project_root(saved_layer)
+        self._add_layer_at_project_root(saved_layer, visible=False)
         self.log(f"Saved cascade polygons to: {output_path}")
 
         if progress_callback:
