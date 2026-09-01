@@ -42,8 +42,9 @@ class TAArcViewshedDialog(QDialog):
         super().__init__(parent)
         self.iface = iface
         self.engine = TAArcViewshedEngine(iface)
-        self._viewshed_task = None
         self._raster_task = None
+        self._step2_running = False
+        self._step2_cancel_requested = False
 
         self.setWindowTitle("Cell Site Data Analyser")
         self.setMinimumWidth(540)
@@ -78,7 +79,17 @@ class TAArcViewshedDialog(QDialog):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("%p%")
-        input_layout.addWidget(self.progress_bar)
+
+        progress_row = QHBoxLayout()
+        progress_row.addWidget(self.progress_bar, stretch=1)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setToolTip(
+            "Stop master viewshed generation after the current tower finishes."
+        )
+        self.btn_cancel.clicked.connect(self._on_cancel_step2)
+        progress_row.addWidget(self.btn_cancel)
+        input_layout.addLayout(progress_row)
 
         layout.addWidget(input_group)
 
@@ -175,7 +186,7 @@ class TAArcViewshedDialog(QDialog):
     def _on_rolling_toggled(self, checked):
         self.rolling_options.setVisible(checked)
 
-    def _set_busy(self, busy):
+    def _set_busy(self, busy, cancellable=False):
         for btn in (
             self.btn_step1,
             self.btn_step2,
@@ -188,6 +199,7 @@ class TAArcViewshedDialog(QDialog):
         self.check_force_rebuild.setEnabled(not busy)
         self.check_rolling_window.setEnabled(not busy)
         self.check_auto_update_masters.setEnabled(not busy)
+        self.btn_cancel.setEnabled(busy and cancellable)
 
     def _validate_dem(self):
         dem_layer = self.dem_layer_combo.currentLayer()
@@ -216,13 +228,6 @@ class TAArcViewshedDialog(QDialog):
         except RuntimeError:
             return False
 
-    def _take_viewshed_task(self):
-        task = self._viewshed_task
-        self._viewshed_task = None
-        if task is None or sip.isdeleted(task):
-            return None
-        return task
-
     def _take_raster_task(self):
         task = self._raster_task
         self._raster_task = None
@@ -230,9 +235,24 @@ class TAArcViewshedDialog(QDialog):
             return None
         return task
 
+    def _step2_cancel_requested_fn(self):
+        return self._step2_cancel_requested
+
     @pyqtSlot(int)
     def _on_progress(self, value):
         self.progress_bar.setValue(max(0, min(100, value)))
+
+    def _on_step2_progress(self, value):
+        self._on_progress(value)
+        QgsApplication.processEvents()
+
+    @pyqtSlot()
+    def _on_cancel_step2(self):
+        if not self._step2_running:
+            return
+        self._step2_cancel_requested = True
+        self.btn_cancel.setEnabled(False)
+        self.progress_label.setText("Cancelling after current tower finishes…")
         QgsApplication.processEvents()
 
     @pyqtSlot()
@@ -297,9 +317,19 @@ class TAArcViewshedDialog(QDialog):
         if dem_layer is None:
             return
 
+        if self._step2_running:
+            QMessageBox.information(
+                self,
+                "Busy",
+                "Master viewshed generation is already running.",
+            )
+            return
+
         suffix = self._suffix_from_ping(ping_layer)
         force_rebuild = self.check_force_rebuild.isChecked()
 
+        self._step2_cancel_requested = False
+        self._step2_running = True
         self._set_busy(True)
         self.progress_bar.setValue(0)
 
@@ -316,7 +346,6 @@ class TAArcViewshedDialog(QDialog):
 
             needed = len(plan["rebuild"]) + len(plan["new"])
             if needed == 0 and not force_rebuild:
-                # Still register kept paths / ensure layers present.
                 self.progress_label.setText("Registering existing Master Viewsheds...")
                 QgsApplication.processEvents()
                 self.engine.sync_master_viewsheds(
@@ -335,16 +364,39 @@ class TAArcViewshedDialog(QDialog):
                 )
                 return
 
-            self.progress_label.setText("Syncing Master Viewsheds...")
+            self._set_busy(True, cancellable=True)
+            self.progress_label.setText("Syncing Master Viewsheds…")
             QgsApplication.processEvents()
-            self.engine.sync_master_viewsheds(
+
+            success = self.engine.sync_master_viewsheds(
                 sites_layer,
                 dem_layer,
-                progress_callback=self._on_progress,
+                progress_callback=self._on_step2_progress,
+                cancel_fn=self._step2_cancel_requested_fn,
                 suffix=suffix,
                 force_rebuild=force_rebuild,
                 plan=plan,
             )
+
+            if self._step2_cancel_requested and not success:
+                count = len(self.engine.master_viewshed_paths)
+                QMessageBox.information(
+                    self,
+                    "Master Viewshed Generation Cancelled",
+                    f"Stopped after the current tower finished.\n\n"
+                    f"{plan['summary']}\n"
+                    f"Masters available now: {count}\n\n"
+                    "Re-run Step 2 later to build any remaining towers.",
+                )
+                return
+
+            if not success:
+                QMessageBox.critical(
+                    self,
+                    "Step 2 Failed",
+                    "Master viewshed generation did not complete. Check the QGIS message log.",
+                )
+                return
 
             count = len(self.engine.master_viewshed_paths)
             skipped = getattr(self.engine, "skipped_master_viewsheds", [])
@@ -371,6 +423,8 @@ class TAArcViewshedDialog(QDialog):
             self._log(str(exc), Qgis.Critical)
             QMessageBox.critical(self, "Step 2 Failed", str(exc))
         finally:
+            self._step2_running = False
+            self._step2_cancel_requested = False
             self.progress_label.setText("")
             self._set_busy(False)
             self.progress_bar.setValue(100)
@@ -396,6 +450,14 @@ class TAArcViewshedDialog(QDialog):
             return
 
         suffix = self._suffix_from_ping(ping_layer)
+
+        if self._step2_running:
+            QMessageBox.information(
+                self,
+                "Busy",
+                "Master viewshed generation is already running.",
+            )
+            return
 
         if self._task_is_active(self._raster_task):
             QMessageBox.information(self, "Busy", "Analysis is already running.")
@@ -481,16 +543,6 @@ class TAArcViewshedDialog(QDialog):
             self.progress_label.setText("")
             self._set_busy(False)
             self.progress_bar.setValue(100)
-
-    @pyqtSlot()
-    def _on_viewshed_finished(self):
-        self._take_viewshed_task()
-        self._set_busy(False)
-
-    @pyqtSlot()
-    def _on_viewshed_terminated(self):
-        self._take_viewshed_task()
-        self._set_busy(False)
 
     @pyqtSlot()
     def _on_raster_finished(self):

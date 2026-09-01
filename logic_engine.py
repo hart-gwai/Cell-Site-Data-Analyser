@@ -2477,6 +2477,14 @@ class TAArcViewshedEngine:
         total = len(to_build) or 1
         for idx, item in enumerate(to_build):
             if cancel_fn and cancel_fn():
+                self.master_viewshed_paths = dict(paths)
+                if manifest_towers:
+                    self._write_master_manifest(output_dir, dem_id, manifest_towers)
+                self.log(
+                    f"Master viewshed generation cancelled after {len(manifest_towers)} "
+                    f"tower(s); {total - idx} remaining.",
+                    Qgis.Warning,
+                )
                 return False
             if progress_callback:
                 progress_callback(int(100 * idx / total))
@@ -3282,7 +3290,11 @@ class TAArcViewshedEngine:
 
 # ====================================================================== Tasks
 class ViewshedGenerationTask(QgsTask):
-    """Background task wrapper for Step 2 viewshed generation."""
+    """
+    Legacy wrapper — do not use for master viewshed sync.
+
+    sync_master_viewsheds() modifies QgsProject and must run on the main thread.
+    """
 
     def __init__(self, description, sites_layer, dem_layer, engine, progress_callback=None):
         super().__init__(description, QgsTask.CanCancel)
