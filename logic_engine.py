@@ -77,7 +77,9 @@ MASTER_RADIUS_EPS_M = 0.5
 MASTER_OBS_HEIGHT_EPS_M = 0.05
 
 ARC_SEGMENTS = 48
-OBSERVER_HEIGHT = 1.75
+# Default observer height ABOVE the DEM/DSM (AGL) for Visibility Analysis OBS_HEIGHT.
+# Must not be absolute elevation — VA adds this to the raster cell.
+OBSERVER_HEIGHT = 0.0
 TARGET_HEIGHT = 0.0
 
 
@@ -1883,13 +1885,28 @@ class TAArcViewshedEngine:
     # ----------------------------------------------------------- Step 1
     def extract_unique_sites(self, ping_layer, dem_layer=None, progress_callback=None, suffix=""):
         """
-        Parse ping CSV layer, transform tower coordinates to EPSG:2326, and
-        aggregate global Min_Radius / Max_Radius per unique Cell_Site.
+        Parse ping layer, transform tower coordinates to EPSG:2326, and
+        aggregate global Min_Radius / Max_Radius / observer AGL per unique Cell_Site.
+
+        observer_height on the prepared layer is metres above the DEM/DSM (AGL).
+        Missing values use the Step 1 default AGL custom property (not DSM elevation).
         """
-        from .csv_prep_engine import _is_null_value, _sample_dem_at_point
+        from .csv_prep_engine import (
+            DEFAULT_OBSERVER_AGL,
+            PROP_DEFAULT_OBSERVER_AGL,
+            _is_null_value,
+        )
 
         field_map = self._resolve_field_map(ping_layer)
         tower_field = field_map["tower"]
+
+        default_agl = DEFAULT_OBSERVER_AGL
+        raw_default = ping_layer.customProperty(PROP_DEFAULT_OBSERVER_AGL)
+        if raw_default not in (None, ""):
+            try:
+                default_agl = float(raw_default)
+            except (TypeError, ValueError):
+                default_agl = DEFAULT_OBSERVER_AGL
 
         aggregates = {}
         total = ping_layer.featureCount() or 1
@@ -1905,13 +1922,12 @@ class TAArcViewshedEngine:
             pt_hk = self._transform_point_to_hk(pt_wgs84)
             min_r = _safe_float(feat[field_map["min_r"]])
             max_r = _safe_float(feat[field_map["max_r"]])
+            # Prepared observer_height is already AGL (may be 0 = on DSM surface).
             obs_h = None
             if field_map.get("observer_h"):
                 raw_obs = feat[field_map["observer_h"]]
                 if not _is_null_value(raw_obs):
-                    candidate = _safe_float(raw_obs)
-                    if candidate not in (0.0, 1.0):
-                        obs_h = candidate
+                    obs_h = _safe_float(raw_obs)
 
             if tower not in aggregates:
                 aggregates[tower] = {
@@ -1934,13 +1950,13 @@ class TAArcViewshedEngine:
                         max(existing_obs, obs_h) if existing_obs is not None else obs_h
                     )
 
-        if dem_layer is not None:
-            for data in aggregates.values():
-                if data.get("observer_height") is None:
-                    centroid = self._centroid_xy(data["points"])
-                    data["observer_height"] = _sample_dem_at_point(
-                        dem_layer, centroid, CRS_HK1980
-                    )
+        # dem_layer kept for call-site compatibility; AGL is never raw DSM elevation.
+        _ = dem_layer
+
+        # Missing AGL → Step 1 default (never raw DEM/DSM elevation).
+        for data in aggregates.values():
+            if data.get("observer_height") is None:
+                data["observer_height"] = default_agl
 
         if not aggregates:
             raise ValueError("No valid ping features found for unique site extraction.")
@@ -2040,13 +2056,14 @@ class TAArcViewshedEngine:
                 continue
             min_radius = float(feat["min_radius"])
             max_radius = float(feat["max_radius"])
+            # AGL above DEM/DSM; 0 is valid (observer on surface).
             observer_height = OBSERVER_HEIGHT
             if feat.fields().indexOf("observer_height") >= 0:
                 val = feat["observer_height"]
                 if val is not None:
                     try:
                         candidate = float(val)
-                        if candidate > 0:
+                        if candidate >= 0 and not math.isnan(candidate):
                             observer_height = candidate
                     except (TypeError, ValueError):
                         pass
@@ -2366,6 +2383,7 @@ class TAArcViewshedEngine:
             attempt_layer.updateExtents()
 
             try:
+                # OBS_HEIGHT = metres above DEM/DSM cell (AGL). Do not pass AMSL.
                 create_params = {
                     "OBSERVER_POINTS": attempt_layer,
                     "DEM": dem_layer,

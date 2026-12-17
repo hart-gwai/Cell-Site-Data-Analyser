@@ -243,7 +243,7 @@ class CsvPrepDialog(QDialog):
             "1) Observer height data available (map column)"
         )
         self.radio_obs_no_data = QRadioButton(
-            "2) No observer height data (use DEM elevation at each ping)"
+            "2) No observer height data (use default height above DEM/DSM)"
         )
         self.obs_mode_group = QButtonGroup(self)
         self.obs_mode_group.setExclusive(True)
@@ -261,10 +261,10 @@ class CsvPrepDialog(QDialog):
         obs_data_layout.addLayout(obs_form)
 
         self.radio_obs_tower = QRadioButton(
-            "Tower height (metres above ground — added to DEM at each ping)"
+            "Tower height (metres above DEM/DSM surface — passed to viewshed as-is)"
         )
         self.radio_obs_altitude = QRadioButton(
-            "Altitude (use CSV value directly — still often labelled “height”)"
+            "Altitude (exact antenna elevation — converted as altitude − DEM/DSM)"
         )
         self.obs_height_type_group = QButtonGroup(self.obs_data_options)
         self.obs_height_type_group.setExclusive(True)
@@ -277,9 +277,23 @@ class CsvPrepDialog(QDialog):
 
         obs_layout.addWidget(self.radio_obs_no_data)
 
+        default_agl_form = QFormLayout()
+        self.spin_default_observer_agl = QDoubleSpinBox()
+        self.spin_default_observer_agl.setDecimals(2)
+        self.spin_default_observer_agl.setRange(0.0, 500.0)
+        self.spin_default_observer_agl.setValue(0.0)
+        self.spin_default_observer_agl.setSuffix(" m above DEM/DSM")
+        default_agl_form.addRow(
+            "Default observer height:", self.spin_default_observer_agl
+        )
+        obs_layout.addLayout(default_agl_form)
+
         dem_hint = QLabel(
-            "When height data is available, blank rows still fall back to DEM at "
-            "each ping. Tower-height mode requires the DEM selected in the main window."
+            "Visibility Analysis treats observer height as metres above the DEM/DSM "
+            "cell. Tower height is used as-is. Altitude (exact antenna elevation) is "
+            "converted with altitude − DEM/DSM, then floored by the default above. "
+            "Blank/missing rows and “no height data” use that default (usually 0). "
+            "Altitude mode requires the DEM/DSM selected in the main window."
         )
         dem_hint.setWordWrap(True)
         obs_layout.addWidget(dem_hint)
@@ -512,6 +526,7 @@ class CsvPrepDialog(QDialog):
                     and self.radio_obs_altitude.isChecked()
                     else OBSERVER_HEIGHT_MODE_TOWER
                 ),
+                default_observer_agl=float(self.spin_default_observer_agl.value()),
             )
 
             from .csv_prep_engine import _prepared_ping_output_path

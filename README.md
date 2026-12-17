@@ -1,4 +1,8 @@
-# Cell Site Data Analyser – User Manual & Guidelines (v2.0.2)
+# Cell Site Data Analyser
+
+> **Full user manual (v2.3.0):** see [USER_MANUAL.md](USER_MANUAL.md) for complete setup, every option, and methodology.
+
+## User Manual & Guidelines (v2.0.2 — summary)
 
 ## 1. Overview & Theory
 The **Cell Site Data Analyser** is an advanced QGIS plugin designed specifically for locating and tracking mobile phone signals, heavily utilized in Search & Rescue (SAR) and law enforcement operations. 
@@ -44,7 +48,7 @@ The plugin reads raw CSV tables. The tool features an auto-mapper in Step 1, but
 
 ### Optional Data Fields
 *   **Cell_Site:** Tower name. If blank, it relies on the Building Layer or generates a fallback ID like `UNLOCATED_{lat}_{lon}`.
-*   **Observer_Height:** Antenna height (in meters). Defaults to 1.75m if empty.
+*   **Observer_Height:** Interpreted as either mast height above the DEM/DSM (tower mode) or exact antenna elevation (altitude mode → converted with altitude − DEM/DSM). Blank / no-data uses a default height **above** the DEM/DSM (default 0 m). Values passed to Visibility Analysis are always AGL, never absolute elevation.
 
 ---
 

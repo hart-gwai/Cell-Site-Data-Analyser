@@ -51,11 +51,16 @@ PREPARED_LAYER_NAME = "Prepared_Ping_Layer"
 DEFAULT_CRS = QgsCoordinateReferenceSystem("EPSG:4326")
 
 # How mapped CSV observer-height values are interpreted before viewshed analysis.
+# Visibility Analysis OBS_HEIGHT is metres ABOVE the DEM/DSM cell (AGL), not AMSL.
 OBSERVER_HEIGHT_MODE_TOWER = "tower_height"
 OBSERVER_HEIGHT_MODE_ALTITUDE = "altitude"
 # Backward-compatible aliases
 OBSERVER_HEIGHT_MODE_AGL = OBSERVER_HEIGHT_MODE_TOWER
 OBSERVER_HEIGHT_MODE_AMSL = OBSERVER_HEIGHT_MODE_ALTITUDE
+
+# Prepared-layer custom property: default AGL used for blanks / no-height mode.
+PROP_DEFAULT_OBSERVER_AGL = "cell_site_analyser/default_observer_agl"
+DEFAULT_OBSERVER_AGL = 0.0
 
 
 def _scenario_output_dir(suffix=""):
@@ -516,33 +521,44 @@ def _resolve_observer_height(
     point,
     source_crs,
     mode=OBSERVER_HEIGHT_MODE_TOWER,
+    default_agl=DEFAULT_OBSERVER_AGL,
     log_fn=None,
 ):
     """
-    Resolve observer height for viewshed analysis from MNO CSV values.
+    Resolve observer height as metres ABOVE the DEM/DSM surface (AGL).
 
-    - Tower height: structure height added to DEM ground at the ping.
-    - Altitude: CSV value used directly (already absolute / as supplied).
-    - Returns None when the CSV value is missing (caller uses DEM fallback).
+    Visibility Analysis adds OBS_HEIGHT to the DEM/DSM cell, so values must be
+    height above the raster — never absolute elevation.
+
+    - Tower height: CSV is mast height above the DSM → return CSV as-is.
+    - Altitude: CSV is exact antenna elevation (AMSL) → return
+      max(default_agl, max(0, CSV − DSM)).
+    - Returns None when the CSV value is missing/placeholder (caller uses default_agl).
     """
+    del log_fn  # reserved for diagnostics
     if _is_null_value(raw_value):
         return None
 
     candidate = _safe_float(raw_value)
+    # Common placeholder values in MNO exports — treat as missing.
     if candidate in (0.0, 1.0):
         return None
 
     if mode == OBSERVER_HEIGHT_MODE_TOWER:
-        if dem_layer is None or not dem_layer.isValid():
-            raise ValueError(
-                "Select a DEM in the main window when observer height is tower height."
-            )
-        ground = _sample_dem_at_point(dem_layer, point, source_crs)
-        if ground is None:
-            return None
-        return ground + candidate
+        return float(candidate)
 
-    return candidate
+    # Altitude (exact antenna elevation) → convert to AGL above DSM.
+    if dem_layer is None or not dem_layer.isValid():
+        raise ValueError(
+            "Select a DEM/DSM in the main window when observer height is altitude "
+            "(exact antenna elevation). The plugin subtracts surface elevation to "
+            "get height above the raster for Visibility Analysis."
+        )
+    ground = _sample_dem_at_point(dem_layer, point, source_crs)
+    if ground is None:
+        return None
+    agl = max(0.0, float(candidate) - float(ground))
+    return max(float(default_agl), agl)
 
 
 def _arc_angles_from_bearing(bearing, delta):
@@ -775,14 +791,16 @@ class CsvPrepEngine:
         suffix="",
         fixed_max_r=None,
         observer_height_mode=OBSERVER_HEIGHT_MODE_TOWER,
+        default_observer_agl=DEFAULT_OBSERVER_AGL,
     ):
         """
         Build Prepared_Ping_Layer from *source_layer* using column *mapping*.
 
-        Observer height handling (MNO data):
-        - Tower height: DEM ground + CSV value at each ping.
-        - Altitude: CSV value used directly.
-        - No column / blank value: DEM sampled at each ping.
+        Observer height is always stored as metres ABOVE the DEM/DSM (AGL),
+        matching Visibility Analysis OBS_HEIGHT:
+        - Tower height: CSV mast height above surface, passed through.
+        - Altitude: exact antenna elevation → max(default_agl, max(0, CSV − DSM)).
+        - No column / blank / placeholder: default_observer_agl (default 0).
         """
         if source_layer is None or not source_layer.isValid():
             raise ValueError("Source layer is invalid.")
@@ -799,6 +817,17 @@ class CsvPrepEngine:
                 raise ValueError("Bearing / Azimuth column is required in this mode.")
             if azimuth_delta <= 0:
                 raise ValueError("Azimuth delta must be greater than zero.")
+
+        if (
+            not _is_none_choice(mapping.get("observer_h"))
+            and observer_height_mode == OBSERVER_HEIGHT_MODE_ALTITUDE
+            and (dem_layer is None or not dem_layer.isValid())
+        ):
+            raise ValueError(
+                "Select a DEM/DSM in the main window for altitude mode. "
+                "Antenna elevation is converted to height above the surface "
+                "(CSV − DSM) for Visibility Analysis."
+            )
 
         feat_to_coord_key, coord_key_to_point = _collect_ping_locations(source_layer)
         if not coord_key_to_point:
@@ -917,6 +946,7 @@ class CsvPrepEngine:
             if not _is_none_choice(mapping.get("timestamp")):
                 timestamp = _format_timestamp(feat[mapping["timestamp"]])
 
+            default_agl = float(default_observer_agl)
             observer_h = None
             if not _is_none_choice(mapping.get("observer_h")):
                 raw_obs = feat[mapping["observer_h"]]
@@ -926,13 +956,13 @@ class CsvPrepEngine:
                     geom.asPoint(),
                     source_layer.crs(),
                     mode=observer_height_mode,
+                    default_agl=default_agl,
                     log_fn=self.log,
                 )
 
-            if observer_h is None and dem_layer is not None:
-                observer_h = _sample_dem_at_point(
-                    dem_layer, geom.asPoint(), source_layer.crs()
-                )
+            # Blanks / no-height mode: AGL default (never raw DSM elevation).
+            if observer_h is None:
+                observer_h = default_agl
 
             out_feat = QgsFeature(out_layer.fields())
             out_feat.setGeometry(QgsGeometry(geom))
@@ -970,8 +1000,9 @@ class CsvPrepEngine:
         if not _is_none_choice(mapping.get("observer_h")):
             mode_note = f", mode={observer_height_mode}"
         self.log(
-            f"Observer height populated for {filled}/{len(out_features)} feature(s)"
-            f"{mode_note}. Unmapped/blank rows use DEM at each ping.",
+            f"Observer height (AGL above DEM/DSM) populated for "
+            f"{filled}/{len(out_features)} feature(s){mode_note}. "
+            f"Unmapped/blank rows use default AGL={float(default_observer_agl)} m.",
         )
 
         layer_name = f"{PREPARED_LAYER_NAME}{suffix}"
@@ -1004,6 +1035,10 @@ class CsvPrepEngine:
         saved_layer.setCustomProperty(
             "cell_site_analyser/time_bin_minutes",
             int(time_bin_minutes or 0),
+        )
+        saved_layer.setCustomProperty(
+            PROP_DEFAULT_OBSERVER_AGL,
+            float(default_observer_agl),
         )
 
         QgsProject.instance().addMapLayer(saved_layer, False)
