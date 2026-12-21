@@ -13,6 +13,7 @@ from datetime import date, datetime
 
 import processing
 from qgis.core import (
+    NULL,
     Qgis,
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
@@ -23,6 +24,7 @@ from qgis.core import (
     QgsMessageLog,
     QgsPointXY,
     QgsProcessingContext,
+    QgsMapLayerType,
     QgsProject,
     QgsRaster,
     QgsVariantUtils,
@@ -37,7 +39,7 @@ from .logic_engine import (
     FIELD_END_AZ,
     FIELD_MAX_RADIUS,
     FIELD_MIN_RADIUS,
-    FIELD_OBSERVER_H,
+    FIELD_SHEET_HEIGHT,
     FIELD_START_AZ,
     FIELD_TIMESTAMP,
     FIELD_TOWER,
@@ -45,22 +47,20 @@ from .logic_engine import (
     _first_matching_field,
     _normalize_azimuth,
     _safe_float,
+    parse_numeric_value,
 )
 
 PREPARED_LAYER_NAME = "Prepared_Ping_Layer"
 DEFAULT_CRS = QgsCoordinateReferenceSystem("EPSG:4326")
 
-# How mapped CSV observer-height values are interpreted before viewshed analysis.
-# Visibility Analysis OBS_HEIGHT is metres ABOVE the DEM/DSM cell (AGL), not AMSL.
-OBSERVER_HEIGHT_MODE_TOWER = "tower_height"
-OBSERVER_HEIGHT_MODE_ALTITUDE = "altitude"
-# Backward-compatible aliases
-OBSERVER_HEIGHT_MODE_AGL = OBSERVER_HEIGHT_MODE_TOWER
-OBSERVER_HEIGHT_MODE_AMSL = OBSERVER_HEIGHT_MODE_ALTITUDE
-
-# Prepared-layer custom property: default AGL used for blanks / no-height mode.
-PROP_DEFAULT_OBSERVER_AGL = "cell_site_analyser/default_observer_agl"
-DEFAULT_OBSERVER_AGL = 0.0
+# Sheet Height is antenna height above ground at the site/building base.
+# observer_height = DEM + sheet Height - DSM, then clamped at 0.
+PROP_STEP1_DSM_LAYER_ID = "cell_site_analyser/step1_dsm_layer_id"
+PROP_STEP1_DSM_SOURCE = "cell_site_analyser/step1_dsm_source"
+PROP_STEP1_DSM_NAME = "cell_site_analyser/step1_dsm_name"
+STEP1_DSM_MISSING_MESSAGE = (
+    "Step 1 DSM layer is missing. Re-run Step 1 and select DSM (roof/surface)."
+)
 
 
 def _scenario_output_dir(suffix=""):
@@ -90,6 +90,9 @@ OUT_START_AZ = "Start_Azimuth"
 OUT_END_AZ = "End_Azimuth"
 OUT_TIMESTAMP = "Timestamp"
 OUT_OBSERVER_H = "observer_height"
+OUT_SHEET_H = "sheet_height"
+OUT_DEM_GROUND = "dem_ground"
+OUT_DSM_ROOF = "dsm_roof"
 
 NONE_CHOICE = "(none — skip)"
 UNLOCATED_PREFIX = "UNLOCATED"
@@ -254,7 +257,7 @@ def auto_guess_mapping(column_names):
         "azimuth": _pick(FIELD_AZIMUTH),
         "beam": _pick(FIELD_BEAM_WIDTH),
         "timestamp": _pick(FIELD_TIMESTAMP),
-        "observer_h": _pick(FIELD_OBSERVER_H),
+        "observer_h": _pick(FIELD_SHEET_HEIGHT),
         "x": lon,
         "y": lat,
     }
@@ -492,6 +495,61 @@ def _raster_value_at_point(provider, point, band=1):
     return None
 
 
+def _raster_source_key(layer):
+    """Stable source/path key for a raster layer."""
+    if layer is None:
+        return ""
+    source = ""
+    try:
+        source = layer.dataProvider().dataSourceUri()
+    except Exception:
+        source = layer.source() if hasattr(layer, "source") else ""
+    source = str(source or "").split("|")[0]
+    return os.path.normpath(source) if source else ""
+
+
+def remember_step1_dsm(prepared_layer, dsm_layer):
+    """Store the Step 1 DSM layer id and source on Prepared_Ping_Layer."""
+    if prepared_layer is None or dsm_layer is None:
+        return
+    prepared_layer.setCustomProperty(PROP_STEP1_DSM_LAYER_ID, dsm_layer.id())
+    prepared_layer.setCustomProperty(PROP_STEP1_DSM_SOURCE, _raster_source_key(dsm_layer))
+    prepared_layer.setCustomProperty(PROP_STEP1_DSM_NAME, dsm_layer.name())
+
+
+def resolve_step1_dsm(prepared_layer):
+    """
+    Return the DSM remembered from Step 1.
+
+    Raises ValueError with STEP1_DSM_MISSING_MESSAGE when it cannot be loaded.
+    Does not fall back to DEM or any other raster.
+    """
+    if prepared_layer is None:
+        raise ValueError(STEP1_DSM_MISSING_MESSAGE)
+
+    layer_id = str(prepared_layer.customProperty(PROP_STEP1_DSM_LAYER_ID) or "")
+    source = str(prepared_layer.customProperty(PROP_STEP1_DSM_SOURCE) or "")
+    project = QgsProject.instance()
+
+    layer = project.mapLayer(layer_id) if layer_id else None
+    if (
+        layer is not None
+        and layer.isValid()
+        and layer.type() == QgsMapLayerType.RasterLayer
+    ):
+        return layer
+
+    if source:
+        source_key = os.path.normpath(source)
+        for candidate in project.mapLayers().values():
+            if candidate.type() != QgsMapLayerType.RasterLayer or not candidate.isValid():
+                continue
+            if _raster_source_key(candidate) == source_key:
+                return candidate
+
+    raise ValueError(STEP1_DSM_MISSING_MESSAGE)
+
+
 def _sample_dem_at_point(dem_layer, point, source_crs):
     """Sample band 1 of *dem_layer* at *point* (in *source_crs*)."""
     if dem_layer is None or not dem_layer.isValid():
@@ -515,50 +573,119 @@ def _sample_dem_at_point(dem_layer, point, source_crs):
     return float(value)
 
 
-def _resolve_observer_height(
-    raw_value,
-    dem_layer,
-    point,
-    source_crs,
-    mode=OBSERVER_HEIGHT_MODE_TOWER,
-    default_agl=DEFAULT_OBSERVER_AGL,
-    log_fn=None,
-):
-    """
-    Resolve observer height as metres ABOVE the DEM/DSM surface (AGL).
+def _format_height_number(value):
+    """Format a height for log lines without trailing zeros."""
+    text = f"{float(value):.10f}".rstrip("0").rstrip(".")
+    return text if text else "0"
 
-    Visibility Analysis adds OBS_HEIGHT to the DEM/DSM cell, so values must be
-    height above the raster — never absolute elevation.
 
-    - Tower height: CSV is mast height above the DSM → return CSV as-is.
-    - Altitude: CSV is exact antenna elevation (AMSL) → return
-      max(default_agl, max(0, CSV − DSM)).
-    - Returns None when the CSV value is missing/placeholder (caller uses default_agl).
+def _site_label(tower, point):
+    """Human label for warnings: site name, otherwise coordinate."""
+    coord = f"{point.y():.5f}, {point.x():.5f}"
+    name = str(tower or "").strip()
+    if name:
+        return f"{name} ({coord})"
+    return coord
+
+
+def _require_raster(layer, label):
+    if layer is None or not layer.isValid():
+        raise ValueError(f"{label} is not selected.")
+    return layer
+
+
+def _sample_required_raster(layer, point, source_crs, label, site_label):
+    value = _sample_dem_at_point(layer, point, source_crs)
+    if value is None:
+        raise ValueError(
+            f"{label} returned NoData or is outside extent for site {site_label}."
+        )
+    return float(value)
+
+
+def calculate_observer_height(dem_ground, sheet_height, dsm_roof):
     """
-    del log_fn  # reserved for diagnostics
+    observer_height = DEM + sheet Height - DSM.
+
+    Any negative calculated value is stored as 0. No threshold is applied.
+    """
+    calculated = float(dem_ground) + float(sheet_height) - float(dsm_roof)
+    observer_height = calculated if calculated >= 0.0 else 0.0
+    below_m = float(dsm_roof) - float(dem_ground) - float(sheet_height)
+    building_height = float(dsm_roof) - float(dem_ground)
+    return {
+        "calculated": calculated,
+        "observer_height": observer_height,
+        "below_m": below_m,
+        "building_height": building_height,
+    }
+
+
+def _below_roof_band_counts(below_values):
+    """Reporting-only severity bands. Counts must add up to the below-roof total."""
+    bands = [0, 0, 0, 0, 0]
+    for below_m in below_values:
+        if below_m <= 10:
+            bands[0] += 1
+        elif below_m <= 20:
+            bands[1] += 1
+        elif below_m <= 50:
+            bands[2] += 1
+        elif below_m <= 100:
+            bands[3] += 1
+        else:
+            bands[4] += 1
+    return tuple(bands)
+
+
+def _parse_sheet_height(raw_value, site_label):
+    """
+    Return float sheet height, or None when blank/missing.
+
+    0 is a valid height. Non-numeric text raises and is never converted to 0.
+    """
     if _is_null_value(raw_value):
         return None
-
-    candidate = _safe_float(raw_value)
-    # Common placeholder values in MNO exports — treat as missing.
-    if candidate in (0.0, 1.0):
-        return None
-
-    if mode == OBSERVER_HEIGHT_MODE_TOWER:
-        return float(candidate)
-
-    # Altitude (exact antenna elevation) → convert to AGL above DSM.
-    if dem_layer is None or not dem_layer.isValid():
+    try:
+        return parse_numeric_value(raw_value, "sheet height", site_label)
+    except ValueError as exc:
         raise ValueError(
-            "Select a DEM/DSM in the main window when observer height is altitude "
-            "(exact antenna elevation). The plugin subtracts surface elevation to "
-            "get height above the raster for Visibility Analysis."
-        )
-    ground = _sample_dem_at_point(dem_layer, point, source_crs)
-    if ground is None:
+            f"Invalid sheet height for site {site_label}: {raw_value!r}"
+        ) from exc
+
+
+def _parse_optional_radius(raw_value, field_name, site_label):
+    """Parse a mapped radius. Blank stays None so AOI / fixed radius can apply."""
+    if _is_null_value(raw_value):
         return None
-    agl = max(0.0, float(candidate) - float(ground))
-    return max(float(default_agl), agl)
+    try:
+        return parse_numeric_value(raw_value, field_name, site_label)
+    except ValueError as exc:
+        raise ValueError(
+            f"Could not parse {field_name} for site {site_label}: {raw_value!r}"
+        ) from exc
+
+
+def height_check_popup_lines(summary):
+    """Lines appended to the existing Step 1 completion popup when counts > 0."""
+    if not summary:
+        return []
+    lines = []
+    below = int(summary.get("below_roof") or 0)
+    if below > 0:
+        a, b, c, d, e = summary.get("bands") or (0, 0, 0, 0, 0)
+        lines.append(
+            f"⚠ Height check: {below} site(s) had negative calculated observer height "
+            f"and were set to 0: {a} within 10 m below roof, {b} >10–20 m, "
+            f"{c} >20–50 m, {d} >50–100 m, {e} >100 m. See log / Prepared_Ping_Layer."
+        )
+    no_height = int(summary.get("no_height") or 0)
+    if no_height > 0:
+        lines.append(
+            f"⚠ Height check: {no_height} site(s) had no sheet height and were set to 0. "
+            "See log / Prepared_Ping_Layer."
+        )
+    return lines
 
 
 def _arc_angles_from_bearing(bearing, delta):
@@ -759,6 +886,7 @@ class CsvPrepEngine:
             ]
             observer_h = max(obs_values) if obs_values else group_feats[0][OUT_OBSERVER_H]
             geom = group_feats[0].geometry()
+            first = group_feats[0]
 
             out_feat = QgsFeature(fields)
             out_feat.setGeometry(QgsGeometry(geom))
@@ -769,7 +897,10 @@ class CsvPrepEngine:
                 start_az,
                 end_az,
                 binned_ts,
-                observer_h
+                observer_h,
+                first[OUT_SHEET_H],
+                first[OUT_DEM_GROUND],
+                first[OUT_DSM_ROOF],
             ])
             binned_features.append(out_feat)
 
@@ -785,25 +916,30 @@ class CsvPrepEngine:
         building_field=None,
         fill_tower_from_buildings=False,
         dem_layer=None,
+        dsm_layer=None,
         azimuth_delta=45.0,
         time_bin_minutes=0,
         aoi_layer=None,
         suffix="",
         fixed_max_r=None,
-        observer_height_mode=OBSERVER_HEIGHT_MODE_TOWER,
-        default_observer_agl=DEFAULT_OBSERVER_AGL,
+        observer_height_mode=None,
+        default_observer_agl=None,
     ):
         """
         Build Prepared_Ping_Layer from *source_layer* using column *mapping*.
 
-        Observer height is always stored as metres ABOVE the DEM/DSM (AGL),
-        matching Visibility Analysis OBS_HEIGHT:
-        - Tower height: CSV mast height above surface, passed through.
-        - Altitude: exact antenna elevation → max(default_agl, max(0, CSV − DSM)).
-        - No column / blank / placeholder: default_observer_agl (default 0).
+        Sheet Height is antenna height above ground at the site/building base.
+        observer_height = DEM + sheet Height - DSM, clamped at 0.
+        Old observer_height_mode / default_observer_agl arguments are ignored.
         """
+        del observer_height_mode, default_observer_agl
+        self.last_height_check = None
+
         if source_layer is None or not source_layer.isValid():
             raise ValueError("Source layer is invalid.")
+
+        dem_layer = _require_raster(dem_layer, "DEM (ground)")
+        dsm_layer = _require_raster(dsm_layer, "DSM (roof/surface)")
 
         if _is_none_choice(mapping.get("min_r")) or _is_none_choice(mapping.get("max_r")):
             if (aoi_layer is None or not aoi_layer.isValid()) and fixed_max_r is None:
@@ -817,17 +953,6 @@ class CsvPrepEngine:
                 raise ValueError("Bearing / Azimuth column is required in this mode.")
             if azimuth_delta <= 0:
                 raise ValueError("Azimuth delta must be greater than zero.")
-
-        if (
-            not _is_none_choice(mapping.get("observer_h"))
-            and observer_height_mode == OBSERVER_HEIGHT_MODE_ALTITUDE
-            and (dem_layer is None or not dem_layer.isValid())
-        ):
-            raise ValueError(
-                "Select a DEM/DSM in the main window for altitude mode. "
-                "Antenna elevation is converted to height above the surface "
-                "(CSV − DSM) for Visibility Analysis."
-            )
 
         feat_to_coord_key, coord_key_to_point = _collect_ping_locations(source_layer)
         if not coord_key_to_point:
@@ -868,6 +993,9 @@ class CsvPrepEngine:
                 QgsField(OUT_END_AZ, QVariant.Double),
                 QgsField(OUT_TIMESTAMP, QVariant.String),
                 QgsField(OUT_OBSERVER_H, QVariant.Double),
+                QgsField(OUT_SHEET_H, QVariant.Double),
+                QgsField(OUT_DEM_GROUND, QVariant.Double),
+                QgsField(OUT_DSM_ROOF, QVariant.Double),
             ]
         )
         out_layer.updateFields()
@@ -875,6 +1003,10 @@ class CsvPrepEngine:
         input_count = source_layer.featureCount()
         out_features = []
         skipped_geom = 0
+        sample_cache = {}
+        below_roof_keys = {}
+        no_height_keys = {}
+        unique_site_keys = set()
 
         # --- AOI Fallback Setup ---
         aoi_geom = None
@@ -911,13 +1043,27 @@ class CsvPrepEngine:
 
             tower_val = cell_sites_by_location[coord_key]
 
+            site_label = _site_label(tower_val, geom.asPoint())
+
             min_r = None
             if not _is_none_choice(mapping.get("min_r")):
-                min_r = _safe_float(feat[mapping.get("min_r")])
+                try:
+                    min_r = _parse_optional_radius(
+                        feat[mapping.get("min_r")], mapping.get("min_r"), site_label
+                    )
+                except ValueError as exc:
+                    self.log(str(exc), Qgis.Critical)
+                    raise
                 
             max_r = None
             if not _is_none_choice(mapping.get("max_r")):
-                max_r = _safe_float(feat[mapping.get("max_r")])
+                try:
+                    max_r = _parse_optional_radius(
+                        feat[mapping.get("max_r")], mapping.get("max_r"), site_label
+                    )
+                except ValueError as exc:
+                    self.log(str(exc), Qgis.Critical)
+                    raise
                 
             if min_r is None or max_r is None or math.isnan(min_r) or math.isnan(max_r):
                 if aoi_geom is not None and point_transform is not None:
@@ -946,23 +1092,55 @@ class CsvPrepEngine:
             if not _is_none_choice(mapping.get("timestamp")):
                 timestamp = _format_timestamp(feat[mapping["timestamp"]])
 
-            default_agl = float(default_observer_agl)
-            observer_h = None
+            if coord_key not in sample_cache:
+                try:
+                    dem_ground = _sample_required_raster(
+                        dem_layer,
+                        geom.asPoint(),
+                        source_layer.crs(),
+                        "DEM (ground)",
+                        site_label,
+                    )
+                except ValueError as exc:
+                    self.log(str(exc), Qgis.Critical)
+                    raise
+                try:
+                    dsm_roof = _sample_required_raster(
+                        dsm_layer,
+                        geom.asPoint(),
+                        source_layer.crs(),
+                        "DSM (roof/surface)",
+                        site_label,
+                    )
+                except ValueError as exc:
+                    self.log(str(exc), Qgis.Critical)
+                    raise
+                sample_cache[coord_key] = (dem_ground, dsm_roof)
+            else:
+                dem_ground, dsm_roof = sample_cache[coord_key]
+
+            sheet_height = None
             if not _is_none_choice(mapping.get("observer_h")):
                 raw_obs = feat[mapping["observer_h"]]
-                observer_h = _resolve_observer_height(
-                    raw_obs,
-                    dem_layer,
-                    geom.asPoint(),
-                    source_layer.crs(),
-                    mode=observer_height_mode,
-                    default_agl=default_agl,
-                    log_fn=self.log,
-                )
+                try:
+                    sheet_height = _parse_sheet_height(raw_obs, site_label)
+                except ValueError as exc:
+                    self.log(str(exc), Qgis.Critical)
+                    raise
 
-            # Blanks / no-height mode: AGL default (never raw DSM elevation).
-            if observer_h is None:
-                observer_h = default_agl
+            unique_site_keys.add((tower_val, coord_key))
+            if sheet_height is None:
+                observer_h = 0.0
+                no_height_keys[(tower_val, coord_key)] = site_label
+            else:
+                result = calculate_observer_height(dem_ground, sheet_height, dsm_roof)
+                observer_h = result["observer_height"]
+                if result["calculated"] < 0.0:
+                    below_roof_keys[(tower_val, coord_key, sheet_height)] = {
+                        "site_label": site_label,
+                        "below_m": result["below_m"],
+                        "building_height": result["building_height"],
+                    }
 
             out_feat = QgsFeature(out_layer.fields())
             out_feat.setGeometry(QgsGeometry(geom))
@@ -975,6 +1153,9 @@ class CsvPrepEngine:
                     end_az,
                     timestamp,
                     observer_h,
+                    NULL if sheet_height is None else sheet_height,
+                    dem_ground,
+                    dsm_roof,
                 ]
             )
             out_features.append(out_feat)
@@ -991,18 +1172,46 @@ class CsvPrepEngine:
         provider.addFeatures(out_features)
         out_layer.updateExtents()
 
-        filled = sum(
-            1
-            for f in out_features
-            if f[OUT_OBSERVER_H] is not None and not _is_null_value(f[OUT_OBSERVER_H])
-        )
-        mode_note = ""
-        if not _is_none_choice(mapping.get("observer_h")):
-            mode_note = f", mode={observer_height_mode}"
+        for warning in below_roof_keys.values():
+            below_m = warning["below_m"]
+            building_height = warning["building_height"]
+            x_text = _format_height_number(below_m)
+            if building_height > 0:
+                percent = below_m / building_height * 100.0
+                self.log(
+                    f"HEIGHT WARNING: {warning['site_label']} antenna is {x_text} m "
+                    f"below DSM roof ({_format_height_number(percent)}% of building height); "
+                    f"observer_height set to 0.",
+                    Qgis.Warning,
+                )
+            else:
+                self.log(
+                    f"HEIGHT WARNING: {warning['site_label']} antenna is {x_text} m "
+                    f"below DSM roof; observer_height set to 0.",
+                    Qgis.Warning,
+                )
+
+        for site_label in no_height_keys.values():
+            self.log(
+                f"HEIGHT WARNING: {site_label} has no sheet height; observer_height set to 0.",
+                Qgis.Warning,
+            )
+
+        below_values = [item["below_m"] for item in below_roof_keys.values()]
+        bands = _below_roof_band_counts(below_values)
+        height_summary = {
+            "total_sites": len(unique_site_keys),
+            "below_roof": len(below_roof_keys),
+            "bands": bands,
+            "no_height": len(no_height_keys),
+        }
+        self.last_height_check = height_summary
+        a, b, c, d, e = bands
         self.log(
-            f"Observer height (AGL above DEM/DSM) populated for "
-            f"{filled}/{len(out_features)} feature(s){mode_note}. "
-            f"Unmapped/blank rows use default AGL={float(default_observer_agl)} m.",
+            f"Height check: {height_summary['total_sites']} sites, "
+            f"{height_summary['below_roof']} below roof set to 0 "
+            f"({a} within 10 m, {b} >10–20 m, {c} >20–50 m, {d} >50–100 m, {e} >100 m), "
+            f"{height_summary['no_height']} with no sheet height set to 0."
         )
 
         layer_name = f"{PREPARED_LAYER_NAME}{suffix}"
@@ -1036,10 +1245,7 @@ class CsvPrepEngine:
             "cell_site_analyser/time_bin_minutes",
             int(time_bin_minutes or 0),
         )
-        saved_layer.setCustomProperty(
-            PROP_DEFAULT_OBSERVER_AGL,
-            float(default_observer_agl),
-        )
+        remember_step1_dsm(saved_layer, dsm_layer)
 
         QgsProject.instance().addMapLayer(saved_layer, False)
         QgsProject.instance().layerTreeRoot().insertLayer(0, saved_layer)

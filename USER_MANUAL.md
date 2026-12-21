@@ -1,4 +1,4 @@
-# Cell Site Data Analyser — User Manual (v2.3.0)
+# Cell Site Data Analyser — User Manual (v2.4.0)
 
 ## Table of contents
 
@@ -41,8 +41,8 @@ The final **Combined Viewshed** rasters show ground that is both **inside the ca
 
 ### From GitHub Release (recommended)
 
-1. Go to [GitHub Releases](https://github.com/hart-gwai/Cell-Site-Data-Analyser/releases) and open the latest stable release (e.g. **v2.3.0**).
-2. Download **`Cell_Site_Data_Analyser_v2.3.0.zip`**.
+1. Go to [GitHub Releases](https://github.com/hart-gwai/Cell-Site-Data-Analyser/releases) and open the latest stable release (e.g. **v2.4.0**).
+2. Download **`Cell_Site_Data_Analyser_v2.4.0.zip`**.
 3. In QGIS: **Plugins → Manage and Install Plugins → Install from ZIP**.
 4. Select the zip file and confirm.
 5. Enable **Cell Site Data Analyser** under the **Installed** tab.
@@ -82,15 +82,16 @@ Without this plugin, master viewshed generation will fail immediately.
 | **CRS** | **Projected, in metres** (e.g. Hong Kong 1980 / **EPSG:2326**) |
 | **Must NOT be** | Geographic degrees (e.g. WGS84 / EPSG:4326 as the DEM CRS) |
 
-The DEM/DSM is used for:
+Step 1 asks you to select two rasters:
 
-- Master viewshed generation (line-of-sight from each tower)
-- **Altitude** observer mode: converting exact antenna elevation to height above the surface (`altitude − DEM/DSM`)
-- Distance calculations when using **Search Area (AOI)** mode without Timing Advance data
+- **DEM (ground)** — ground level at the site
+- **DSM (roof/surface)** — roof level on a building, or ground/surface level where there is no building
 
-A **DSM** (surface model with buildings) is fine and often preferred. Visibility Analysis treats observer height as metres **above the raster cell**, not as absolute elevation.
+The main window also has **DEM (ground)** and **DSM (roof/surface)** selectors. Step 1 starts with those choices. Step 2 uses the DSM selected in Step 1 for master viewshed generation.
 
-**Load the DEM/DSM** into your QGIS project before running any step.
+Visibility Analysis treats observer height as metres **above the raster cell**, not as absolute elevation.
+
+**Load the DEM and DSM** into your QGIS project before running Step 1.
 
 ### 3.3 Save your QGIS project first
 
@@ -235,7 +236,8 @@ Before any step, configure:
 
 | Control | Description |
 |---------|-------------|
-| **DEM Layer** | Projected-metre elevation raster (required for all steps) |
+| **DEM (ground)** | Ground-level elevation raster used by Step 1 |
+| **DSM (roof/surface)** | Roof/surface raster used by Step 1 and by Step 2 viewsheds |
 | **Target Ping Layer** | The prepared point layer from Step 1 (required for Steps 2–3) |
 | **Progress bar** | Shows operation progress (0–100%) |
 | **Cancel** | Active during Step 2 generation only — stops after the current tower finishes |
@@ -245,7 +247,7 @@ Before any step, configure:
 ## 8. Step 1 — Prepare Cell Site Data
 
 **Button:** Step 1 — Prepare Cell Site Data  
-**Requires:** DEM selected in main dialog
+**Requires:** DEM (ground) and DSM (roof/surface) selected in the Step 1 dialog
 
 Opens the **Prepare Cell Site Data** dialog. Converts a raw CSV into a standardized GeoPackage point layer.
 
@@ -376,32 +378,23 @@ Choose **one** of two modes:
 
 ### 8.7 Observer Height
 
-Visibility Analysis (`OBS_HEIGHT`) expects metres **above the DEM/DSM cell** (AGL). This plugin always stores and passes AGL — never absolute elevation as the viewshed observer height.
+In Step 1, select **DEM (ground)** and **DSM (roof/surface)**.
 
-Choose **one** of two top-level modes, plus the shared default:
+Sheet **Height** means antenna height in metres above ground at the site or building base.
 
-| Control | Effect |
-|---------|--------|
-| **Default observer height** | Metres above DEM/DSM (default **0**). Used for no-data / blank rows; also floors altitude results. Raise it if DSM surface blocking is too strict. |
+The plugin calculates:
 
-#### Mode 1: Observer height data available (default)
+`observer_height = DEM + sheet Height − DSM`
 
-| Sub-option | Effect (`OBS_HEIGHT` / stored `observer_height`) |
-|------------|--------------------------------------------------|
-| **Tower height** (default) | CSV = mast height above DEM/DSM → **pass CSV as-is** |
-| **Altitude** | CSV = exact antenna elevation → **`max(default, max(0, CSV − DEM/DSM))`** |
+That stored `observer_height` is metres above the DSM cell. Step 2 passes it to Visibility Analysis as `OBS_HEIGHT`.
 
-| Field | Effect |
-|-------|--------|
-| **Observer height column** | CSV column with height / altitude values |
+- If the result is negative, `observer_height` is set to 0 and a warning is written to the plugin log.
+- If sheet Height is blank, `observer_height` is set to 0 and a warning is written to the plugin log.
+- Sheet Height `0` is a real value, not a blank.
 
-Blank, missing, or placeholder values `0` / `1` in the CSV → use **default observer height**. Altitude mode requires the DEM/DSM in the main dialog.
+After Step 1, open `Prepared_Ping_Layer` and inspect `sheet_height`, `dem_ground`, `dsm_roof` and `observer_height`. You can edit `observer_height` before Step 2. Step 2 uses the edited `observer_height` and does not recalculate it from the other height fields.
 
-#### Mode 2: No observer height data
-
-No CSV height column is read. Every ping gets the **default observer height** (AGL above DEM/DSM).
-
-**After upgrading to v2.3.0:** re-run Step 1 → Step 2 → Step 3 on a fresh project (or rebuild masters). Older prepared layers may still store incorrect absolute-style heights.
+**After upgrading:** re-run Step 1 → Step 2 → Step 3. Older prepared layers and cached master viewsheds may still use the previous height values.
 
 ---
 
@@ -421,7 +414,10 @@ No CSV height column is read. Every ping gets the **default observer height** (A
 | `Start_Azimuth` | Wedge start (degrees) |
 | `End_Azimuth` | Wedge end (degrees) |
 | `Timestamp` | Normalized datetime string |
-| `observer_height` | Height above DEM/DSM in metres (AGL) for Visibility Analysis |
+| `observer_height` | Metres above the DSM cell, passed to Visibility Analysis as OBS_HEIGHT |
+| `sheet_height` | Sheet Height from the operator CSV (blank if missing) |
+| `dem_ground` | DEM value sampled at the site |
+| `dsm_roof` | DSM value sampled at the site |
 
 After Step 1, select this layer as **Target Ping Layer** in the main dialog.
 
@@ -437,7 +433,7 @@ After Step 1, select this layer as **Target Ping Layer** in the main dialog.
    - One point per `Cell_Site` (centroid of all ping locations for that tower, in EPSG:2326)
    - **Global min radius** = minimum of all ping min radii for that tower
    - **Global max radius** = maximum of all ping max radii for that tower
-   - **Observer height (AGL)** = maximum AGL across pings (or Step 1 default AGL if unset)
+   - **Observer height** = maximum `observer_height` across pings for that tower
 
 2. **Sync plan** — compare each tower's requirements against existing master rasters:
 
@@ -468,7 +464,7 @@ Each master viewshed is a **full 360°** raster (not limited to the ping azimuth
 | Parameter | Source |
 |-----------|--------|
 | Observer location | Unique site point |
-| Observer height | Aggregated AGL `observer_height` from pings (metres above DEM/DSM) |
+| Observer height | Aggregated `observer_height` from pings (metres above the DSM cell) |
 | Inner radius (`RADIUS_IN`) | Global min radius (donut hole); retried with 0 if algorithm fails |
 | Outer radius (`RADIUS`) | Global max radius |
 | Target height | 0 m (ground level) |
@@ -762,4 +758,4 @@ Pure **geometric** overlap — **no terrain applied yet**. Compare with Combined
 
 ---
 
-*Cell Site Data Analyser v2.3.0 — hart-gwai*
+*Cell Site Data Analyser v2.4.0 — hart-gwai*

@@ -52,7 +52,18 @@ FIELD_END_AZ = ("End_Azimuth", "EndAz", "Azimuth_End", "end_bearing", "Max of Az
 FIELD_AZIMUTH = ("Azimuth", "Bearing", "Direction")
 FIELD_BEAM_WIDTH = ("Beam_Width", "BeamWidth", "Sector_Width", "Angle")
 FIELD_TIMESTAMP = ("Timestamp", "Event_Time", "DateTime", "Time", "Ping_Time", "Minute")
-FIELD_OBSERVER_H = ("observer_height", "Observer_Height", "obs_height", "height")
+# Prepared_Ping_Layer OBS_HEIGHT source. Later steps must read only this field.
+FIELD_OBSERVER_H = ("observer_height",)
+# CSV / operator-sheet Height column names used only for Step 1 mapping guesses.
+FIELD_SHEET_HEIGHT = (
+    "Height",
+    "height",
+    "Observer_Height",
+    "observer_height",
+    "obs_height",
+    "Antenna_Height",
+    "antenna_height",
+)
 
 LAYER_UNIQUE_SITES = "Unique_Cell_Sites"
 LAYER_TA_POLYGONS = "Cell Site Arcs"
@@ -92,13 +103,53 @@ def _first_matching_field(fields, candidates):
     return None
 
 
+def _normalize_numeric_text(value):
+    """Strip surrounding spaces and thousands commas before numeric parse."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (int, float)):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    return text.replace(",", "")
+
+
 def _safe_float(value, default=0.0):
     if value is None:
         return default
     try:
-        return float(value)
+        normalized = _normalize_numeric_text(value)
+        if normalized is None:
+            return default
+        return float(normalized)
     except (TypeError, ValueError):
         return default
+
+
+def parse_numeric_value(value, field_name="value", site_label=None):
+    """
+    Parse a required numeric CSV / attribute value.
+
+    Thousands commas and surrounding spaces are removed first.
+    Raises ValueError on failure; never substitutes 0.
+    """
+    original = value
+    where = f" for {site_label}" if site_label else ""
+    try:
+        normalized = _normalize_numeric_text(value)
+        if normalized is None:
+            raise ValueError("blank")
+        number = float(normalized)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Could not parse {field_name}{where}: {original!r}"
+        ) from exc
+    if math.isnan(number) or math.isinf(number):
+        raise ValueError(f"Could not parse {field_name}{where}: {original!r}")
+    return number
 
 
 def _normalize_azimuth(angle):
@@ -159,21 +210,26 @@ def _master_coverage_ok(stored, needed_min, needed_max, needed_obs):
     True when an existing master still covers the required radii / observer height.
 
     Keep when stored max reach is enough, stored inner hole is not larger than
-    needed, and stored observer is at least as tall (more visibility is safer).
+    needed, and stored observer height matches the needed height within the
+    existing cache tolerance. A different final observer_height must rebuild.
     """
     if not stored:
+        return False
+    stored_obs_raw = stored.get("observer_height", None)
+    if stored_obs_raw is None:
         return False
     try:
         stored_min = float(stored.get("min_radius", 0))
         stored_max = float(stored.get("max_radius", -1))
-        stored_obs = float(stored.get("observer_height", OBSERVER_HEIGHT))
+        stored_obs = float(stored_obs_raw)
+        needed_obs = float(needed_obs)
     except (TypeError, ValueError):
         return False
     if stored_max + MASTER_RADIUS_EPS_M < needed_max:
         return False
     if stored_min - MASTER_RADIUS_EPS_M > needed_min:
         return False
-    if stored_obs + MASTER_OBS_HEIGHT_EPS_M < needed_obs:
+    if abs(stored_obs - needed_obs) > MASTER_OBS_HEIGHT_EPS_M:
         return False
     return True
 
@@ -1888,25 +1944,19 @@ class TAArcViewshedEngine:
         Parse ping layer, transform tower coordinates to EPSG:2326, and
         aggregate global Min_Radius / Max_Radius / observer AGL per unique Cell_Site.
 
-        observer_height on the prepared layer is metres above the DEM/DSM (AGL).
-        Missing values use the Step 1 default AGL custom property (not DSM elevation).
+        observer_height on the prepared layer is metres above the DSM cell.
+        Later steps read only observer_height and never recalculate it from
+        sheet_height, dem_ground or dsm_roof. A manual edit of observer_height
+        is used as stored.
         """
-        from .csv_prep_engine import (
-            DEFAULT_OBSERVER_AGL,
-            PROP_DEFAULT_OBSERVER_AGL,
-            _is_null_value,
-        )
+        from .csv_prep_engine import _is_null_value
 
         field_map = self._resolve_field_map(ping_layer)
         tower_field = field_map["tower"]
-
-        default_agl = DEFAULT_OBSERVER_AGL
-        raw_default = ping_layer.customProperty(PROP_DEFAULT_OBSERVER_AGL)
-        if raw_default not in (None, ""):
-            try:
-                default_agl = float(raw_default)
-            except (TypeError, ValueError):
-                default_agl = DEFAULT_OBSERVER_AGL
+        if not field_map.get("observer_h"):
+            raise ValueError(
+                "Prepared_Ping_Layer is missing observer_height. Re-run Prepare Cell Site Data."
+            )
 
         aggregates = {}
         total = ping_layer.featureCount() or 1
@@ -1920,14 +1970,23 @@ class TAArcViewshedEngine:
 
             pt_wgs84 = feat.geometry().asPoint()
             pt_hk = self._transform_point_to_hk(pt_wgs84)
-            min_r = _safe_float(feat[field_map["min_r"]])
-            max_r = _safe_float(feat[field_map["max_r"]])
-            # Prepared observer_height is already AGL (may be 0 = on DSM surface).
-            obs_h = None
-            if field_map.get("observer_h"):
-                raw_obs = feat[field_map["observer_h"]]
-                if not _is_null_value(raw_obs):
-                    obs_h = _safe_float(raw_obs)
+            try:
+                min_r = parse_numeric_value(feat[field_map["min_r"]], field_map["min_r"], tower)
+                max_r = parse_numeric_value(feat[field_map["max_r"]], field_map["max_r"], tower)
+            except ValueError as exc:
+                self.log(str(exc), Qgis.Critical)
+                raise
+            # Prepared observer_height is already metres above the DSM cell.
+            # 0 is valid. Do not read sheet_height / dem_ground / dsm_roof.
+            raw_obs = feat[field_map["observer_h"]]
+            if _is_null_value(raw_obs):
+                obs_h = 0.0
+            else:
+                try:
+                    obs_h = parse_numeric_value(raw_obs, "observer_height", tower)
+                except ValueError as exc:
+                    self.log(str(exc), Qgis.Critical)
+                    raise
 
             if tower not in aggregates:
                 aggregates[tower] = {
@@ -1950,13 +2009,12 @@ class TAArcViewshedEngine:
                         max(existing_obs, obs_h) if existing_obs is not None else obs_h
                     )
 
-        # dem_layer kept for call-site compatibility; AGL is never raw DSM elevation.
+        # dem_layer kept for call-site compatibility; height is never resampled here.
         _ = dem_layer
 
-        # Missing AGL → Step 1 default (never raw DEM/DSM elevation).
         for data in aggregates.values():
             if data.get("observer_height") is None:
-                data["observer_height"] = default_agl
+                data["observer_height"] = 0.0
 
         if not aggregates:
             raise ValueError("No valid ping features found for unique site extraction.")
@@ -2056,17 +2114,18 @@ class TAArcViewshedEngine:
                 continue
             min_radius = float(feat["min_radius"])
             max_radius = float(feat["max_radius"])
-            # AGL above DEM/DSM; 0 is valid (observer on surface).
+            # Metres above the DSM cell; 0 is valid. Read only observer_height.
             observer_height = OBSERVER_HEIGHT
             if feat.fields().indexOf("observer_height") >= 0:
                 val = feat["observer_height"]
                 if val is not None:
                     try:
-                        candidate = float(val)
-                        if candidate >= 0 and not math.isnan(candidate):
+                        candidate = parse_numeric_value(val, "observer_height", tower)
+                        if candidate >= 0:
                             observer_height = candidate
-                    except (TypeError, ValueError):
-                        pass
+                    except ValueError as exc:
+                        self.log(str(exc), Qgis.Critical)
+                        raise
             if min_radius >= max_radius:
                 min_radius = 0.0
             specs.append(
@@ -2148,7 +2207,7 @@ class TAArcViewshedEngine:
                         "path": os.path.normpath(path),
                         "min_radius": meta.get("min_radius", 0),
                         "max_radius": meta.get("max_radius", -1),
-                        "observer_height": meta.get("observer_height", OBSERVER_HEIGHT),
+                        "observer_height": meta.get("observer_height"),
                         "dem_id": manifest.get("dem_id") or meta.get("dem_id") or "",
                         "file_stem": meta.get("file_stem") or _safe_file_stem(key),
                     },
@@ -2187,7 +2246,7 @@ class TAArcViewshedEngine:
                         "path": os.path.normpath(path),
                         "min_radius": 0,
                         "max_radius": float("inf"),
-                        "observer_height": OBSERVER_HEIGHT,
+                        "observer_height": None,
                         "dem_id": "",
                         "file_stem": _safe_file_stem(tower),
                         "unverified": True,
@@ -2258,11 +2317,14 @@ class TAArcViewshedEngine:
                 if legacy_path and (
                     candidate is None or candidate.get("unverified")
                 ):
+                    stored_obs = None
+                    if candidate is not None:
+                        stored_obs = candidate.get("observer_height")
                     candidate = {
                         "path": legacy_path,
                         "min_radius": spec["min_radius"],
                         "max_radius": spec["max_radius"],
-                        "observer_height": spec["observer_height"],
+                        "observer_height": stored_obs,
                         "dem_id": dem_id,
                         "file_stem": spec["file_stem"],
                     }
@@ -2274,14 +2336,12 @@ class TAArcViewshedEngine:
                         "path": candidate["path"],
                         "min_radius": spec["min_radius"],
                         "max_radius": spec["max_radius"],
-                        "observer_height": spec["observer_height"],
+                        "observer_height": candidate.get("observer_height"),
                         "dem_id": dem_id or candidate.get("dem_id") or "",
                         "file_stem": spec["file_stem"],
                     }
 
-            dem_ok = True
-            if candidate and candidate.get("dem_id") and dem_id:
-                dem_ok = candidate["dem_id"] == dem_id
+            dem_ok = bool(candidate and dem_id and candidate.get("dem_id") == dem_id)
             can_keep = (
                 not force_rebuild
                 and dem_ok

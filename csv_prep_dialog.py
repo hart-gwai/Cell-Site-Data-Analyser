@@ -5,7 +5,7 @@ Prepare Cell Site Data dialog: map CSV columns and build unique cell sites.
 
 import os
 import re
-from qgis.PyQt.QtCore import pyqtSlot, Qt
+from qgis.PyQt.QtCore import pyqtSlot, Qt, QSettings
 from qgis.PyQt.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -40,10 +40,9 @@ from .csv_prep_engine import (
     DEFAULT_BUILDING_NAME_FIELD,
     DEFAULT_CRS,
     NONE_CHOICE,
-    OBSERVER_HEIGHT_MODE_ALTITUDE,
-    OBSERVER_HEIGHT_MODE_TOWER,
     PREPARED_LAYER_NAME,
     auto_guess_mapping,
+    height_check_popup_lines,
     load_csv_as_layer,
     read_csv_column_names,
 )
@@ -53,12 +52,18 @@ from .logic_engine import LAYER_UNIQUE_SITES, LOG_TAG
 class CsvPrepDialog(QDialog):
     """Import CSV, map columns, and build prepared ping + unique cell site layers."""
 
-    def __init__(self, iface, viewshed_engine=None, dem_layer=None, parent=None):
+    def __init__(self, iface, viewshed_engine=None, dem_layer=None, dsm_layer=None, parent=None):
         super().__init__(parent)
         self.iface = iface
         self.viewshed_engine = viewshed_engine
         self.dem_layer = dem_layer
+        self.dsm_layer = dsm_layer
         self.engine = CsvPrepEngine()
+        # Old saved height-mode settings are ignored; there is only one Height interpretation.
+        try:
+            QSettings().value("cell_site_analyser/observer_height_mode", None)
+        except Exception:
+            pass
         self._column_names = []
         self._csv_path = ""
 
@@ -91,6 +96,26 @@ class CsvPrepDialog(QDialog):
         csv_form.addRow("CSV file:", csv_row)
         source_layout.addLayout(csv_form)
         layout.addWidget(source_group)
+
+        raster_group = QGroupBox("Elevation rasters")
+        raster_form = QFormLayout(raster_group)
+        self.dem_layer_combo = QgsMapLayerComboBox()
+        self.dem_layer_combo.setFilters(QgsMapLayerProxyModel.RasterLayer)
+        self.dem_layer_combo.setAllowEmptyLayer(True)
+        self.dsm_layer_combo = QgsMapLayerComboBox()
+        self.dsm_layer_combo.setFilters(QgsMapLayerProxyModel.RasterLayer)
+        self.dsm_layer_combo.setAllowEmptyLayer(True)
+        if self.dem_layer is not None:
+            self.dem_layer_combo.setLayer(self.dem_layer)
+        else:
+            self.dem_layer_combo.setLayer(None)
+        if self.dsm_layer is not None:
+            self.dsm_layer_combo.setLayer(self.dsm_layer)
+        else:
+            self.dsm_layer_combo.setLayer(None)
+        raster_form.addRow("DEM (ground)", self.dem_layer_combo)
+        raster_form.addRow("DSM (roof/surface)", self.dsm_layer_combo)
+        layout.addWidget(raster_group)
 
         # Base combos
         self.combo_x = self._make_combo()
@@ -238,62 +263,17 @@ class CsvPrepDialog(QDialog):
         # Observer Height
         obs_group = QGroupBox("Observer Height")
         obs_layout = QVBoxLayout(obs_group)
-
-        self.radio_obs_data_available = QRadioButton(
-            "1) Observer height data available (map column)"
-        )
-        self.radio_obs_no_data = QRadioButton(
-            "2) No observer height data (use default height above DEM/DSM)"
-        )
-        self.obs_mode_group = QButtonGroup(self)
-        self.obs_mode_group.setExclusive(True)
-        self.obs_mode_group.addButton(self.radio_obs_data_available)
-        self.obs_mode_group.addButton(self.radio_obs_no_data)
-        self.radio_obs_data_available.setChecked(True)
-        self.obs_mode_group.buttonClicked.connect(self._on_observer_mode_changed)
-        obs_layout.addWidget(self.radio_obs_data_available)
-
-        self.obs_data_options = QWidget()
-        obs_data_layout = QVBoxLayout(self.obs_data_options)
-        obs_data_layout.setContentsMargins(20, 0, 0, 0)
         obs_form = QFormLayout()
-        obs_form.addRow("Observer height column:", self.combo_observer_h)
-        obs_data_layout.addLayout(obs_form)
-
-        self.radio_obs_tower = QRadioButton(
-            "Tower height (metres above DEM/DSM surface — passed to viewshed as-is)"
-        )
-        self.radio_obs_altitude = QRadioButton(
-            "Altitude (exact antenna elevation — converted as altitude − DEM/DSM)"
-        )
-        self.obs_height_type_group = QButtonGroup(self.obs_data_options)
-        self.obs_height_type_group.setExclusive(True)
-        self.obs_height_type_group.addButton(self.radio_obs_tower)
-        self.obs_height_type_group.addButton(self.radio_obs_altitude)
-        self.radio_obs_tower.setChecked(True)
-        obs_data_layout.addWidget(self.radio_obs_tower)
-        obs_data_layout.addWidget(self.radio_obs_altitude)
-        obs_layout.addWidget(self.obs_data_options)
-
-        obs_layout.addWidget(self.radio_obs_no_data)
-
-        default_agl_form = QFormLayout()
-        self.spin_default_observer_agl = QDoubleSpinBox()
-        self.spin_default_observer_agl.setDecimals(2)
-        self.spin_default_observer_agl.setRange(0.0, 500.0)
-        self.spin_default_observer_agl.setValue(0.0)
-        self.spin_default_observer_agl.setSuffix(" m above DEM/DSM")
-        default_agl_form.addRow(
-            "Default observer height:", self.spin_default_observer_agl
-        )
-        obs_layout.addLayout(default_agl_form)
+        obs_form.addRow("Sheet Height column:", self.combo_observer_h)
+        obs_layout.addLayout(obs_form)
 
         dem_hint = QLabel(
-            "Visibility Analysis treats observer height as metres above the DEM/DSM "
-            "cell. Tower height is used as-is. Altitude (exact antenna elevation) is "
-            "converted with altitude − DEM/DSM, then floored by the default above. "
-            "Blank/missing rows and “no height data” use that default (usually 0). "
-            "Altitude mode requires the DEM/DSM selected in the main window."
+            "Sheet Height is antenna height in metres above ground at the site or "
+            "building base. The plugin samples DEM (ground) and DSM (roof/surface) "
+            "and stores observer_height = DEM + sheet Height − DSM. A negative "
+            "result is set to 0. A blank sheet Height is also set to 0. You can "
+            "inspect sheet_height, dem_ground, dsm_roof and observer_height in "
+            "Prepared_Ping_Layer and edit observer_height before Step 2."
         )
         dem_hint.setWordWrap(True)
         obs_layout.addWidget(dem_hint)
@@ -318,7 +298,6 @@ class CsvPrepDialog(QDialog):
         self._on_arc_mode_changed()
         self._on_dist_mode_changed()
         self._on_no_ta_mode_changed()
-        self._on_observer_mode_changed()
         self._on_building_fill_changed(False)
 
     @pyqtSlot(bool)
@@ -346,11 +325,6 @@ class CsvPrepDialog(QDialog):
         is_aoi = self.radio_no_ta_aoi.isChecked()
         self.aoi_options.setVisible(is_aoi)
         self.fixed_r_options.setVisible(not is_aoi)
-
-    @pyqtSlot()
-    def _on_observer_mode_changed(self, _button=None):
-        has_data = self.radio_obs_data_available.isChecked()
-        self.obs_data_options.setVisible(has_data)
 
     @pyqtSlot()
     def _on_arc_mode_changed(self):
@@ -468,8 +442,6 @@ class CsvPrepDialog(QDialog):
             "timestamp": self.combo_timestamp.currentText(),
             "observer_h": self.combo_observer_h.currentText(),
         }
-        if self.radio_obs_no_data.isChecked():
-            mapping["observer_h"] = NONE_CHOICE
         return mapping
 
     @pyqtSlot()
@@ -507,6 +479,13 @@ class CsvPrepDialog(QDialog):
                     fixed_max_r = self.spin_fixed_max_r.value()
                     suffix = f"_{int(fixed_max_r)}m cell site radius"
 
+            dem_layer = self.dem_layer_combo.currentLayer()
+            dsm_layer = self.dsm_layer_combo.currentLayer()
+            if dem_layer is None:
+                raise ValueError("DEM (ground) is not selected.")
+            if dsm_layer is None:
+                raise ValueError("DSM (roof/surface) is not selected.")
+
             ping_layer = self.engine.prepare_layer(
                 source,
                 mapping,
@@ -514,19 +493,13 @@ class CsvPrepDialog(QDialog):
                 building_layer=building,
                 building_field=building_field,
                 fill_tower_from_buildings=fill_from_buildings,
-                dem_layer=self.dem_layer,
+                dem_layer=dem_layer,
+                dsm_layer=dsm_layer,
                 azimuth_delta=self.spin_azimuth_delta.value(),
                 time_bin_minutes=int(self.spin_time_bin.value()),
                 aoi_layer=aoi_layer,
                 suffix=suffix,
                 fixed_max_r=fixed_max_r,
-                observer_height_mode=(
-                    OBSERVER_HEIGHT_MODE_ALTITUDE
-                    if self.radio_obs_data_available.isChecked()
-                    and self.radio_obs_altitude.isChecked()
-                    else OBSERVER_HEIGHT_MODE_TOWER
-                ),
-                default_observer_agl=float(self.spin_default_observer_agl.value()),
             )
 
             from .csv_prep_engine import _prepared_ping_output_path
@@ -536,11 +509,18 @@ class CsvPrepDialog(QDialog):
                 f"Prepare Cell Site Data complete: {ping_count} ping(s)."
             )
 
+            complete_text = (
+                f"Created '{PREPARED_LAYER_NAME}{suffix}' with {ping_count} feature(s).\n\n"
+                f"Saved to scenario folder:\n{_prepared_ping_output_path(suffix)}"
+            )
+            extra_lines = height_check_popup_lines(self.engine.last_height_check)
+            if extra_lines:
+                complete_text += "\n\n" + "\n".join(extra_lines)
+
             QMessageBox.information(
                 self,
                 "Prepare Cell Site Data Complete",
-                f"Created '{PREPARED_LAYER_NAME}{suffix}' with {ping_count} feature(s).\n\n"
-                f"Saved to scenario folder:\n{_prepared_ping_output_path(suffix)}",
+                complete_text,
             )
             self.accept()
 

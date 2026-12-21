@@ -1,6 +1,6 @@
 # Cell Site Data Analyser
 
-> **Full user manual (v2.3.0):** see [USER_MANUAL.md](USER_MANUAL.md) for complete setup, every option, and methodology.
+> **Full user manual (v2.4.0):** see [USER_MANUAL.md](USER_MANUAL.md) for complete setup, every option, and methodology.
 
 ## User Manual & Guidelines (v2.0.2 — summary)
 
@@ -48,7 +48,7 @@ The plugin reads raw CSV tables. The tool features an auto-mapper in Step 1, but
 
 ### Optional Data Fields
 *   **Cell_Site:** Tower name. If blank, it relies on the Building Layer or generates a fallback ID like `UNLOCATED_{lat}_{lon}`.
-*   **Observer_Height:** Interpreted as either mast height above the DEM/DSM (tower mode) or exact antenna elevation (altitude mode → converted with altitude − DEM/DSM). Blank / no-data uses a default height **above** the DEM/DSM (default 0 m). Values passed to Visibility Analysis are always AGL, never absolute elevation.
+*   **Height:** Antenna height in metres above ground at the site or building base. In Step 1 you select **DEM (ground)** and **DSM (roof/surface)**. The plugin stores `observer_height = DEM + sheet Height − DSM`. A negative result is set to 0 and logged. A blank sheet Height is set to 0 and logged. After Step 1 you can inspect `sheet_height`, `dem_ground`, `dsm_roof` and `observer_height` in `Prepared_Ping_Layer`, and you can edit `observer_height` before Step 2.
 
 ---
 
@@ -56,12 +56,13 @@ The plugin reads raw CSV tables. The tool features an auto-mapper in Step 1, but
 *Converts the raw CSV into a clean, standardized GIS point layer.*
 
 1. **Save your QGIS project** (The plugin writes files to a scenario folder next to your `.qgs` file).
-2. Select your DEM Layer in the main window dropdown.
+2. In the main window, select **DEM (ground)** and **DSM (roof/surface)**.
 3. Click **Step 1 — Prepare Cell Site Data**.
-4. Browse for your raw CSV. 
-5. Verify the auto-mapped columns (ensure X=Longitude, Y=Latitude).
-6. *(Optional)* Check "Assign building names from polygon layer", select your building layer, and choose the name field. The tool will do a spatial join to identify tower names.
-7. Click **Run**.
+4. Browse for your raw CSV.
+5. Confirm **DEM (ground)** and **DSM (roof/surface)**.
+6. Verify the auto-mapped columns (ensure X=Longitude, Y=Latitude). Map the sheet **Height** column if the CSV has one.
+7. *(Optional)* Check "Assign building names from polygon layer", select your building layer, and choose the name field. The tool will do a spatial join to identify tower names.
+8. Click **Prepare Cell Site Data**.
 *   **Output:** Generates `Prepared_Ping_Layer` (a GeoPackage of points in EPSG:4326).
 
 ---
@@ -69,7 +70,7 @@ The plugin reads raw CSV tables. The tool features an auto-mapper in Step 1, but
 ## 5. Step 2: The Core Analysis & Methodology
 *This executes the complex temporal, geometric, and topographic math.*
 
-In the main dialog, select your `Prepared_Ping_Layer` and your DEM Layer. 
+In the main dialog, select your `Prepared_Ping_Layer`. Step 2 uses the DSM selected in Step 1. 
 
 ### A. The Temporal Logic: Rolling Time Window
 If the target is moving, you can activate the **Rolling Time Window**.

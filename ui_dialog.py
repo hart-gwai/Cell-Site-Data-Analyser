@@ -65,11 +65,22 @@ class TAArcViewshedDialog(QDialog):
         input_layout = QVBoxLayout(input_group)
 
         dem_row = QHBoxLayout()
-        dem_row.addWidget(QLabel("DEM Layer:"))
+        dem_row.addWidget(QLabel("DEM (ground):"))
         self.dem_layer_combo = QgsMapLayerComboBox()
         self.dem_layer_combo.setFilters(QgsMapLayerProxyModel.RasterLayer)
+        self.dem_layer_combo.setAllowEmptyLayer(True)
+        self.dem_layer_combo.setLayer(None)
         dem_row.addWidget(self.dem_layer_combo, stretch=1)
         input_layout.addLayout(dem_row)
+
+        dsm_row = QHBoxLayout()
+        dsm_row.addWidget(QLabel("DSM (roof/surface):"))
+        self.dsm_layer_combo = QgsMapLayerComboBox()
+        self.dsm_layer_combo.setFilters(QgsMapLayerProxyModel.RasterLayer)
+        self.dsm_layer_combo.setAllowEmptyLayer(True)
+        self.dsm_layer_combo.setLayer(None)
+        dsm_row.addWidget(self.dsm_layer_combo, stretch=1)
+        input_layout.addLayout(dsm_row)
 
         ping_form = QFormLayout()
         self.combo_pings = QgsMapLayerComboBox()
@@ -200,6 +211,7 @@ class TAArcViewshedDialog(QDialog):
         ):
             btn.setEnabled(not busy)
         self.dem_layer_combo.setEnabled(not busy)
+        self.dsm_layer_combo.setEnabled(not busy)
         self.combo_pings.setEnabled(not busy)
         self.check_force_rebuild.setEnabled(not busy)
         self.check_rolling_window.setEnabled(not busy)
@@ -207,11 +219,36 @@ class TAArcViewshedDialog(QDialog):
         self.btn_cancel.setEnabled(busy and cancellable)
 
     def _validate_dem(self):
-        dem_layer = self.dem_layer_combo.currentLayer()
-        if dem_layer is None:
-            QMessageBox.warning(self, "Missing Input", "Select a DEM raster layer.")
+        """Return the DSM used for Visibility Analysis."""
+        return self._resolve_step2_dsm()
+
+    def _resolve_step2_dsm(self, ping_layer=None):
+        """
+        Use the DSM remembered from Step 1.
+
+        If the main-window DSM selector points at a different raster, set it to
+        the Step 1 DSM and log the automatic change.
+        """
+        from .csv_prep_engine import (
+            STEP1_DSM_MISSING_MESSAGE,
+            resolve_step1_dsm,
+        )
+        from .logic_engine import _dem_fingerprint
+
+        if ping_layer is None:
+            ping_layer = self.combo_pings.currentLayer()
+        try:
+            dsm_layer = resolve_step1_dsm(ping_layer)
+        except ValueError:
+            QMessageBox.warning(self, "Missing Input", STEP1_DSM_MISSING_MESSAGE)
+            self._log(STEP1_DSM_MISSING_MESSAGE, Qgis.Critical)
             return None
-        return dem_layer
+
+        current = self.dsm_layer_combo.currentLayer()
+        if current is None or _dem_fingerprint(current) != _dem_fingerprint(dsm_layer):
+            self.dsm_layer_combo.setLayer(dsm_layer)
+            self._log(f"Step 2 DSM set to Step 1 DSM: {dsm_layer.name()}")
+        return dsm_layer
 
     def _validate_ping(self):
         ping_layer = self.combo_pings.currentLayer()
@@ -379,18 +416,19 @@ class TAArcViewshedDialog(QDialog):
     @pyqtSlot()
     def _open_prepare_cell_site_data(self):
         dem_layer = self.dem_layer_combo.currentLayer()
-        if not dem_layer:
-            QMessageBox.warning(
-                self,
-                "Missing Input",
-                "Please select a DEM Layer in the main window before running Step 1.",
-            )
-            return
-
+        dsm_layer = self.dsm_layer_combo.currentLayer()
         dialog = CsvPrepDialog(
-            self.iface, viewshed_engine=self.engine, dem_layer=dem_layer, parent=self
+            self.iface,
+            viewshed_engine=self.engine,
+            dem_layer=dem_layer,
+            dsm_layer=dsm_layer,
+            parent=self,
         )
-        dialog.exec_()
+        if dialog.exec_():
+            if dialog.dem_layer_combo.currentLayer() is not None:
+                self.dem_layer_combo.setLayer(dialog.dem_layer_combo.currentLayer())
+            if dialog.dsm_layer_combo.currentLayer() is not None:
+                self.dsm_layer_combo.setLayer(dialog.dsm_layer_combo.currentLayer())
 
     def _extract_sites(self, ping_layer, dem_layer, suffix):
         self.progress_label.setText("Extracting Unique Cell Sites...")
@@ -406,7 +444,7 @@ class TAArcViewshedDialog(QDialog):
         ping_layer = self._validate_ping()
         if ping_layer is None:
             return
-        dem_layer = self._validate_dem()
+        dem_layer = self._resolve_step2_dsm(ping_layer)
         if dem_layer is None:
             return
 
@@ -434,7 +472,7 @@ class TAArcViewshedDialog(QDialog):
         ping_layer = self._validate_ping()
         if ping_layer is None:
             return
-        dem_layer = self._validate_dem()
+        dem_layer = self._resolve_step2_dsm(ping_layer)
         if dem_layer is None:
             return
 
@@ -521,7 +559,7 @@ class TAArcViewshedDialog(QDialog):
         ping_layer = self._validate_ping()
         if ping_layer is None:
             return
-        dem_layer = self._validate_dem()
+        dem_layer = self._resolve_step2_dsm(ping_layer)
         if dem_layer is None:
             return
 
