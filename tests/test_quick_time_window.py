@@ -31,8 +31,15 @@ from qgis.core import (  # noqa: E402
     QgsRasterLayer,
     QgsVectorLayer,
 )
-from qgis.PyQt.QtCore import QVariant  # noqa: E402
-from qgis.PyQt.QtWidgets import QPushButton  # noqa: E402
+from qgis.PyQt.QtCore import QPoint, QVariant  # noqa: E402
+from qgis.PyQt.QtWidgets import (  # noqa: E402
+    QCheckBox,
+    QGroupBox,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QTabWidget,
+)
 
 RESULTS = []
 VA_AVAILABLE = False
@@ -294,6 +301,7 @@ def run_tests():
     )
     from cell_site_data_analyser.logic_engine import TAArcViewshedEngine
     from cell_site_data_analyser.quick_time_window import (
+        QUICK_HELP_TEXT,
         build_timeline_model,
         clamp_handles,
         is_full_range,
@@ -1001,6 +1009,366 @@ def run_tests():
             and "actual_nodata = -9999" not in joined
             and "except Exception as exc:" not in joined.split("def _compute_viewshed_pass_records")[1].split("def _run_viewshed_analysis_pass")[0],
             "source scan",
+        )
+
+        dialog.combo_pings.setLayer(prepared)
+        dialog._on_ping_layer_changed(prepared)
+        dialog.check_rolling_window.setChecked(True)
+        dialog._refresh_quick_summary()
+        dialog.show()
+        QgsApplication.processEvents()
+        content_h = dialog.content_height()
+        dialog._fit_normal_state_size()
+        QgsApplication.processEvents()
+        measured_w = dialog.width()
+        measured_h = dialog.height()
+        hint_h = content_h
+        input_pos = dialog.input_group.mapTo(dialog, QPoint(0, 0))
+        step1_pos = dialog.step1_group.mapTo(dialog, QPoint(0, 0))
+        step2_pos = dialog.step2_group.mapTo(dialog, QPoint(0, 0))
+        step3_pos = dialog.step3_group.mapTo(dialog, QPoint(0, 0))
+        footer_pos = dialog.footer.mapTo(dialog, QPoint(0, 0))
+        scroll_pos = dialog.scroll_area.mapTo(dialog, QPoint(0, 0))
+        input_full = dialog.input_group.width() >= int(dialog.width() * 0.85)
+        step1_full = dialog.step1_group.width() >= int(dialog.width() * 0.85)
+        step1_below = step1_pos.y() >= input_pos.y() + dialog.input_group.height() - 2
+        no_overlap_top = (
+            input_pos.y() + dialog.input_group.height() <= step1_pos.y() + 2
+        )
+        step2_left_of_3 = step2_pos.x() < step3_pos.x()
+        bottom_overlap = not (
+            step2_pos.y() + dialog.step2_group.height() <= step3_pos.y()
+            or step3_pos.y() + dialog.step3_group.height() <= step2_pos.y()
+        )
+        bottom_below_step1 = (
+            step2_pos.y() >= step1_pos.y() + dialog.step1_group.height() - 2
+            and step3_pos.y() >= step1_pos.y() + dialog.step1_group.height() - 2
+        )
+        footer_below = footer_pos.y() >= scroll_pos.y() + dialog.scroll_area.height() - 2
+        step1_help_above_btn = (
+            dialog.lbl_step1_help.mapTo(dialog.step1_group, QPoint(0, 0)).y()
+            < dialog.btn_step1.mapTo(dialog.step1_group, QPoint(0, 0)).y()
+        )
+        step1_btn_full = dialog.btn_step1.width() >= int(dialog.step1_group.width() * 0.85)
+        record(
+            27,
+            "Layout A dialog is compact, stacked, and keeps the progress footer visible",
+            measured_h <= 650
+            and hint_h <= 650
+            and measured_w <= 1100
+            and input_full
+            and step1_full
+            and step1_below
+            and no_overlap_top
+            and step2_left_of_3
+            and bottom_overlap
+            and bottom_below_step1
+            and footer_below
+            and step1_help_above_btn
+            and step1_btn_full
+            and dialog.scroll_area.widget() is not None
+            and dialog.findChildren(QTabWidget) == [],
+            "size={0}x{1}; input_w={2}; step1_w={3}; footer_y={4}".format(
+                measured_w,
+                measured_h,
+                dialog.input_group.width(),
+                dialog.step1_group.width(),
+                footer_pos.y(),
+            ),
+        )
+
+        labels = [lab.text() for lab in dialog.findChildren(QLabel)]
+        buttons = [btn.text() for btn in dialog.findChildren(QPushButton)]
+        checks = [box.text() for box in dialog.findChildren(QCheckBox)]
+        groups = [box.title() for box in dialog.findChildren(QGroupBox)]
+        required_buttons = [
+            "Prepare Cell Site Data",
+            "Last ping",
+            "Last 10 min",
+            "Last 30 min",
+            "Last 60 min",
+            "Full analysis",
+            "Preview Sync",
+            "Generate / Update Master Viewsheds",
+            "Run Analysis",
+            "Cancel",
+        ]
+        required_groups = [
+            "Input Setup",
+            "Step 1 — Prepare Cell Site Data",
+            "Step 2 — Select Time Window and Generate Master Viewsheds",
+            "Step 3 — Analysis",
+        ]
+        time_window_inside = dialog.timeline.parent() is not None and dialog.step2_group.isAncestorOf(
+            dialog.timeline
+        )
+        summary_inside = dialog.step2_group.isAncestorOf(dialog.lbl_quick_summary)
+        buttons_inside = all(
+            dialog.step2_group.isAncestorOf(dialog.quick_buttons[name])
+            for name in ("Last ping", "Last 10 min", "Last 30 min", "Last 60 min", "Full analysis")
+        )
+        visible_ok = all(
+            widget.isVisible()
+            for widget in (
+                dialog.dem_layer_combo,
+                dialog.dsm_layer_combo,
+                dialog.combo_pings,
+                dialog.btn_step1,
+                dialog.timeline,
+                dialog.lbl_quick_summary,
+                dialog.btn_preview_sync,
+                dialog.btn_step2,
+                dialog.check_rolling_window,
+                dialog.spin_window_size,
+                dialog.btn_step3,
+                dialog.btn_cancel,
+                dialog.progress_bar,
+            )
+        )
+        record(
+            28,
+            "Required controls exist once with exact names and Time Window sits in Step 2",
+            all(groups.count(name) == 1 for name in required_groups)
+            and all(buttons.count(name) == 1 for name in required_buttons)
+            and labels.count("DEM (ground):") == 1
+            and labels.count("DSM (roof/surface):") == 1
+            and labels.count("Target Ping Layer:") == 1
+            and labels.count("Time Window") == 1
+            and checks.count("Force rebuild all master viewsheds") == 1
+            and checks.count("Apply rolling time window across sequential time bins") == 1
+            and checks.count("Auto-update masters if needed before analysis") == 1
+            and time_window_inside
+            and summary_inside
+            and buttons_inside
+            and visible_ok
+            and not hasattr(dialog, "spin_step_size")
+            and "Run Time Window" not in buttons
+            and "Step Size" not in labels,
+            "groups={0}".format(groups),
+        )
+
+        visible_blobs = []
+        for widget in dialog.findChildren(QLabel) + dialog.findChildren(QPushButton) + dialog.findChildren(QCheckBox) + dialog.findChildren(QGroupBox):
+            visible_blobs.append(widget.text() if hasattr(widget, "text") else "")
+            visible_blobs.append(widget.title() if hasattr(widget, "title") else "")
+            visible_blobs.append(widget.toolTip())
+        visible_blobs.append(dialog.lbl_quick_summary.text())
+        visible_blobs.append(dialog.windowTitle())
+        docs = []
+        for name in ("README.md", "USER_MANUAL.md", "ui_dialog.py", "logic_engine.py"):
+            docs.append(open(os.path.join(PLUGIN_DIR, name), encoding="utf-8").read())
+        user_text = "\n".join(visible_blobs + docs)
+        forbidden = (
+            "Quick Time Window",
+            "Quick",
+            "(frontline)",
+            "frontline",
+            "front line",
+        )
+        hits = [token for token in forbidden if token in user_text]
+        exempt_internal = []
+        for path, text in (
+            ("ui_dialog.py", docs[2]),
+            ("logic_engine.py", docs[3]),
+        ):
+            if "Quick_Summary_Subset" in text:
+                exempt_internal.append(path + ":Quick_Summary_Subset")
+        # User-visible scan ignores the internal subset layer name.
+        scanned = user_text.replace("Quick_Summary_Subset", "")
+        hits = [token for token in forbidden if token in scanned]
+        record(
+            29,
+            "User-visible strings contain no Quick Time Window, Quick, or frontline wording",
+            not hits,
+            "hits={0}; exempt={1}".format(hits, exempt_internal),
+        )
+
+        record(
+            30,
+            "Help wordings are tooltips; each group shows at most one visible help line",
+            QUICK_HELP_TEXT in dialog.step2_group.toolTip()
+            and "Selection applies to Step 2 and Step 3." in dialog.lbl_time_window_help.text()
+            and dialog.lbl_step1_help.text().startswith("Import a CSV")
+            and dialog.lbl_step3_help.text().startswith("Build TA / cascade")
+            and dialog.step1_group.toolTip().startswith("Import a CSV")
+            and "Extract unique cell sites" in dialog.step2_group.toolTip()
+            and dialog.step3_group.toolTip().startswith("Build TA / cascade"),
+            dialog.lbl_time_window_help.text(),
+        )
+
+        bow = QgsGeometry.fromWkt(
+            "POLYGON((836200 820400, 836400 820600, 836200 820600, "
+            "836400 820400, 836200 820400))"
+        )
+        bow_layer = QgsVectorLayer("Polygon?crs=EPSG:2326", "bow", "memory")
+        bow_provider = bow_layer.dataProvider()
+        bow_provider.addAttributes(
+            [
+                QgsField("Participating_Towers", QVariant.String),
+                QgsField("Timestamp", QVariant.String),
+            ]
+        )
+        bow_layer.updateFields()
+        bow_feat = QgsFeature(bow_layer.fields())
+        bow_feat.setGeometry(bow)
+        bow_feat.setAttributes(["SITE_A", "2026-12-14 10:00-10:10"])
+        bow_provider.addFeature(bow_feat)
+        bow_feat = next(bow_layer.getFeatures())
+        repair_logs = []
+        original_log = crop_engine.log
+
+        def capture_log(message, level=None):
+            repair_logs.append(str(message))
+            if level is None:
+                return original_log(message)
+            return original_log(message, level)
+
+        crop_engine.log = capture_log
+        crop_engine.cutline_repair_count = 0
+        crop_engine.cutline_empty_after_repair_count = 0
+        repair_ok = False
+        repair_msg = ""
+        try:
+            repaired = crop_engine._compute_clipped_viewshed_binary(
+                bow_feat,
+                "cascade",
+                9,
+                ["SITE_A"],
+                ["SITE_A"],
+                crop_dir,
+                "2026-12-14 10_00-10_10",
+                "SITE_A",
+            )
+            repair_ok = (
+                repaired is not None
+                and not repaired.get("empty_after_repair")
+                and repaired["binary"] is not None
+                and repaired["binary"].size > 0
+                and crop_engine.cutline_repair_count == 1
+                and any(
+                    "invalid and repaired" in item and "SITE_A" in item
+                    for item in repair_logs
+                )
+            )
+            repair_msg = "count={0}; logs={1}".format(
+                crop_engine.cutline_repair_count, repair_logs[:2]
+            )
+        except Exception as exc:
+            repair_msg = str(exc)
+        record(
+            31,
+            "Invalid bow-tie cascade mask is repaired, cropped, logged, and counted",
+            repair_ok,
+            repair_msg[:240],
+        )
+
+        empty_geom = QgsGeometry.fromWkt(
+            "POLYGON((836250 820450, 836251 820450, 836252 820450, 836250 820450))"
+        )
+        empty_layer = QgsVectorLayer("Polygon?crs=EPSG:2326", "emptyfix", "memory")
+        empty_provider = empty_layer.dataProvider()
+        empty_provider.addAttributes(
+            [
+                QgsField("Cell_Site", QVariant.String),
+                QgsField("Timestamp", QVariant.String),
+            ]
+        )
+        empty_layer.updateFields()
+        empty_feat = QgsFeature(empty_layer.fields())
+        empty_feat.setGeometry(empty_geom)
+        empty_feat.setAttributes(["SITE_A", "2026-12-14 10:00:00"])
+        empty_provider.addFeature(empty_feat)
+        empty_feat = next(empty_layer.getFeatures())
+        crop_engine.cutline_repair_count = 0
+        crop_engine.cutline_empty_after_repair_count = 0
+        repair_logs[:] = []
+        empty_ok = False
+        empty_msg = ""
+        try:
+            empty_computed = crop_engine._compute_clipped_viewshed_binary(
+                empty_feat,
+                "ta",
+                10,
+                ["SITE_A"],
+                ["SITE_A"],
+                crop_dir,
+                "2026-12-14 10_00",
+                "SITE_A",
+            )
+            empty_ok = (
+                empty_computed is not None
+                and empty_computed.get("empty_after_repair")
+                and crop_engine.cutline_empty_after_repair_count == 1
+                and any("empty after repair" in item and "SITE_A" in item for item in repair_logs)
+            )
+            empty_msg = "status={0}; count={1}".format(
+                empty_computed.get("empty_after_repair") if empty_computed else None,
+                crop_engine.cutline_empty_after_repair_count,
+            )
+        except Exception as exc:
+            empty_msg = str(exc)
+        record(
+            32,
+            "Geometry that repairs to empty is logged and counted as empty-after-repair",
+            empty_ok,
+            empty_msg[:240],
+        )
+
+        crop_engine.log = original_log
+        still_bad = QgsGeometry.fromWkt(
+            "POLYGON((836200 820400, 836400 820600, 836200 820600, "
+            "836400 820400, 836200 820400))"
+        )
+        bad_layer = QgsVectorLayer("Polygon?crs=EPSG:2326", "stillbad", "memory")
+        bad_provider = bad_layer.dataProvider()
+        bad_provider.addAttributes(
+            [
+                QgsField("Cell_Site", QVariant.String),
+                QgsField("Timestamp", QVariant.String),
+            ]
+        )
+        bad_layer.updateFields()
+        bad_feat = QgsFeature(bad_layer.fields())
+        bad_feat.setGeometry(still_bad)
+        bad_feat.setAttributes(["SITE_A", "2026-12-14 10:00:00"])
+        bad_provider.addFeature(bad_feat)
+        bad_feat = next(bad_layer.getFeatures())
+        import cell_site_data_analyser.logic_engine as logic_mod
+
+        original_prepare = logic_mod.prepare_cutline_geometry
+
+        def leave_invalid(geom):
+            return geom, "invalid"
+
+        logic_mod.prepare_cutline_geometry = leave_invalid
+        loud_ok = False
+        loud_msg = ""
+        try:
+            crop_engine._compute_clipped_viewshed_binary(
+                bad_feat,
+                "ta",
+                11,
+                ["SITE_A"],
+                ["SITE_A"],
+                crop_dir,
+                "2026-12-14 10_00",
+                "SITE_A",
+            )
+        except Exception as exc:
+            loud_msg = str(exc)
+            loud_ok = (
+                "SITE_A" in loud_msg
+                and "2026-12-14 10_00" in loud_msg
+                and "GDAL:" in loud_msg
+                and crop_master in loud_msg
+            )
+        finally:
+            logic_mod.prepare_cutline_geometry = original_prepare
+        record(
+            33,
+            "Geometry that stays invalid after repair stops loudly with window, site, and file",
+            loud_ok,
+            loud_msg[:240],
         )
 
         RESULTS.append(

@@ -16,6 +16,8 @@ from qgis.PyQt.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -73,86 +75,124 @@ class TAArcViewshedDialog(QDialog):
         self._step2_had_on_top = False
 
         self.setWindowTitle("Cell Site Data Analyser")
-        self.setMinimumWidth(540)
+        self.setMinimumSize(980, 520)
+        self.resize(1040, 640)
         self._build_ui()
+        self._fit_normal_state_size()
+
+    def content_height(self):
+        """Return the height needed to show every control without scrolling."""
+        body = self.scroll_area.widget()
+        body_h = body.sizeHint().height() if body is not None else 0
+        footer_h = self.footer.sizeHint().height()
+        margins = self.layout().contentsMargins()
+        spacing = self.layout().spacing()
+        return body_h + footer_h + margins.top() + margins.bottom() + spacing
+
+    def _fit_normal_state_size(self):
+        needed = self.content_height()
+        height = min(650, max(520, needed))
+        self.resize(1040, height)
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._fit_normal_state_size()
+
+    def _compact_layout(self, layout):
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
+        return layout
+
+    def _field_column(self, label_text, widget):
+        column = QVBoxLayout()
+        self._compact_layout(column)
+        column.addWidget(QLabel(label_text))
+        widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        column.addWidget(widget)
+        return column
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
+        self._compact_layout(layout)
 
-        input_group = QGroupBox("Input Setup")
-        input_layout = QVBoxLayout(input_group)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        self._compact_layout(body_layout)
 
-        dem_row = QHBoxLayout()
-        dem_row.addWidget(QLabel("DEM (ground):"))
+        step1_help = (
+            f"Import a CSV, map columns, and create '{PREPARED_LAYER_NAME}' (EPSG:4326). "
+            f"Outputs go to a scenario folder next to the project file."
+        )
+        step2_help = (
+            "Extract unique cell sites and sync 360° master viewsheds into a "
+            "shared project folder (Master Viewshed) — not per scenario. "
+            "Reuses existing rasters when coverage is still adequate."
+        )
+        step3_help = (
+            "Build TA / cascade polygons and clip-combine master viewsheds. "
+            "Does not regenerate masters unless auto-update is enabled."
+        )
+
+        self.input_group = QGroupBox("Input Setup")
+        input_layout = QHBoxLayout(self.input_group)
+        self._compact_layout(input_layout)
         self.dem_layer_combo = QgsMapLayerComboBox()
         self.dem_layer_combo.setFilters(QgsMapLayerProxyModel.RasterLayer)
         self.dem_layer_combo.setAllowEmptyLayer(True)
         self.dem_layer_combo.setLayer(None)
-        dem_row.addWidget(self.dem_layer_combo, stretch=1)
-        input_layout.addLayout(dem_row)
-
-        dsm_row = QHBoxLayout()
-        dsm_row.addWidget(QLabel("DSM (roof/surface):"))
         self.dsm_layer_combo = QgsMapLayerComboBox()
         self.dsm_layer_combo.setFilters(QgsMapLayerProxyModel.RasterLayer)
         self.dsm_layer_combo.setAllowEmptyLayer(True)
         self.dsm_layer_combo.setLayer(None)
-        dsm_row.addWidget(self.dsm_layer_combo, stretch=1)
-        input_layout.addLayout(dsm_row)
-
-        ping_form = QFormLayout()
         self.combo_pings = QgsMapLayerComboBox()
         self.combo_pings.setFilters(QgsMapLayerProxyModel.PointLayer)
-        ping_form.addRow("Target Ping Layer:", self.combo_pings)
-        input_layout.addLayout(ping_form)
-
-        self.progress_label = QLabel("")
-        input_layout.addWidget(self.progress_label)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("%p%")
-
-        progress_row = QHBoxLayout()
-        progress_row.addWidget(self.progress_bar, stretch=1)
-        self.btn_cancel = QPushButton("Cancel")
-        self.btn_cancel.setEnabled(False)
-        self.btn_cancel.setToolTip(
-            "Stop master viewshed generation after the current tower finishes."
+        input_layout.addLayout(self._field_column("DEM (ground):", self.dem_layer_combo), 1)
+        input_layout.addLayout(
+            self._field_column("DSM (roof/surface):", self.dsm_layer_combo), 1
         )
-        self.btn_cancel.clicked.connect(self._on_cancel_step2)
-        progress_row.addWidget(self.btn_cancel)
-        input_layout.addLayout(progress_row)
-
-        layout.addWidget(input_group)
-
-        # --- Step 1 ---
-        step1_group = QGroupBox(f"Step 1 — {STEP_PREPARE}")
-        step1_layout = QVBoxLayout(step1_group)
-        step1_layout.addWidget(
-            QLabel(
-                f"Import a CSV, map columns, and create '{PREPARED_LAYER_NAME}' (EPSG:4326). "
-                f"Outputs go to a scenario folder next to the project file."
-            )
+        input_layout.addLayout(
+            self._field_column("Target Ping Layer:", self.combo_pings), 1
         )
+        body_layout.addWidget(self.input_group)
+
+        self.step1_group = QGroupBox(f"Step 1 — {STEP_PREPARE}")
+        self.step1_group.setToolTip(step1_help)
+        step1_layout = QVBoxLayout(self.step1_group)
+        self._compact_layout(step1_layout)
+        self.lbl_step1_help = QLabel(step1_help)
+        self.lbl_step1_help.setWordWrap(True)
+        self.lbl_step1_help.setToolTip(step1_help)
+        step1_layout.addWidget(self.lbl_step1_help)
         self.btn_step1 = QPushButton(STEP_PREPARE)
+        self.btn_step1.setToolTip(step1_help)
+        self.btn_step1.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.btn_step1.clicked.connect(self._open_prepare_cell_site_data)
         step1_layout.addWidget(self.btn_step1)
-        layout.addWidget(step1_group)
+        body_layout.addWidget(self.step1_group)
 
-        # --- Quick Time Window (frontline) ---
-        self.quick_group = QGroupBox("Quick Time Window (frontline)")
-        quick_layout = QVBoxLayout(self.quick_group)
-        quick_layout.addWidget(QLabel(QUICK_HELP_TEXT))
+        bottom_row = QHBoxLayout()
+        self._compact_layout(bottom_row)
+
+        self.step2_group = QGroupBox("Step 2 — Select Time Window and Generate Master Viewsheds")
+        self.quick_group = self.step2_group
+        self.step2_group.setToolTip(QUICK_HELP_TEXT + "\n\n" + step2_help)
+        step2_layout = QVBoxLayout(self.step2_group)
+        self._compact_layout(step2_layout)
+
+        self.lbl_time_window = QLabel("Time Window")
+        self.lbl_time_window.setToolTip(QUICK_HELP_TEXT)
+        step2_layout.addWidget(self.lbl_time_window)
+        self.lbl_time_window_help = QLabel(SELECTION_APPLIES_LINE)
+        self.lbl_time_window_help.setToolTip(QUICK_HELP_TEXT)
+        step2_layout.addWidget(self.lbl_time_window_help)
+
         self.timeline = TimelineWidget()
+        self.timeline.setToolTip(QUICK_HELP_TEXT)
         self.timeline.selectionChanged.connect(self._refresh_quick_summary)
-        quick_layout.addWidget(self.timeline)
+        step2_layout.addWidget(self.timeline)
 
         quick_btn_row = QHBoxLayout()
+        self._compact_layout(quick_btn_row)
         self.quick_buttons = {}
         for label in (
             "Last ping",
@@ -165,28 +205,14 @@ class TAArcViewshedDialog(QDialog):
             button.clicked.connect(lambda _checked=False, name=label: self._apply_quick_button(name))
             quick_btn_row.addWidget(button)
             self.quick_buttons[label] = button
-        quick_layout.addLayout(quick_btn_row)
+        step2_layout.addLayout(quick_btn_row)
 
         self.lbl_quick_summary = QLabel("Select Prepared_Ping_Layer to choose a time window.")
         self.lbl_quick_summary.setWordWrap(True)
-        quick_layout.addWidget(self.lbl_quick_summary)
-        layout.addWidget(self.quick_group)
+        step2_layout.addWidget(self.lbl_quick_summary)
 
-        self.combo_pings.layerChanged.connect(self._on_ping_layer_changed)
-        self._quick_model = None
-        self._quick_force_full = False
-
-        # --- Step 2: Master Viewsheds ---
-        step2_group = QGroupBox("Step 2 — Master Viewsheds")
-        step2_layout = QVBoxLayout(step2_group)
-        step2_layout.addWidget(
-            QLabel(
-                "Extract unique cell sites and sync 360° master viewsheds into a "
-                "shared project folder (Master Viewshed) — not per scenario. "
-                "Reuses existing rasters when coverage is still adequate."
-            )
-        )
         self.lbl_sync_preview = QLabel("Sync preview: (run to plan)")
+        self.lbl_sync_preview.setToolTip(step2_help)
         self.lbl_sync_preview.setWordWrap(True)
         step2_layout.addWidget(self.lbl_sync_preview)
 
@@ -194,6 +220,7 @@ class TAArcViewshedDialog(QDialog):
         step2_layout.addWidget(self.check_force_rebuild)
 
         btn_row = QHBoxLayout()
+        self._compact_layout(btn_row)
         self.btn_preview_sync = QPushButton("Preview Sync")
         self.btn_preview_sync.clicked.connect(self._preview_master_sync)
         btn_row.addWidget(self.btn_preview_sync)
@@ -201,17 +228,18 @@ class TAArcViewshedDialog(QDialog):
         self.btn_step2.clicked.connect(self._run_step2_masters)
         btn_row.addWidget(self.btn_step2, stretch=1)
         step2_layout.addLayout(btn_row)
-        layout.addWidget(step2_group)
+        bottom_row.addWidget(self.step2_group, 128)
 
-        # --- Step 3: Analysis ---
-        step3_group = QGroupBox("Step 3 — Analysis")
-        step3_layout = QVBoxLayout(step3_group)
-        step3_layout.addWidget(
-            QLabel(
-                "Build TA / cascade polygons and clip-combine master viewsheds. "
-                "Does not regenerate masters unless auto-update is enabled."
-            )
+        self.step3_group = QGroupBox("Step 3 — Analysis")
+        self.step3_group.setToolTip(step3_help)
+        step3_layout = QVBoxLayout(self.step3_group)
+        self._compact_layout(step3_layout)
+        self.lbl_step3_help = QLabel(
+            "Build TA / cascade polygons and clip-combine master viewsheds."
         )
+        self.lbl_step3_help.setWordWrap(True)
+        self.lbl_step3_help.setToolTip(step3_help)
+        step3_layout.addWidget(self.lbl_step3_help)
 
         self.check_rolling_window = QCheckBox(
             "Apply rolling time window across sequential time bins"
@@ -221,7 +249,8 @@ class TAArcViewshedDialog(QDialog):
 
         self.rolling_options = QWidget()
         rolling_form = QFormLayout(self.rolling_options)
-        rolling_form.setContentsMargins(20, 0, 0, 0)
+        rolling_form.setContentsMargins(12, 0, 0, 0)
+        rolling_form.setSpacing(4)
         self.spin_window_size = QDoubleSpinBox()
         self.spin_window_size.setDecimals(0)
         self.spin_window_size.setRange(1, 100)
@@ -244,12 +273,51 @@ class TAArcViewshedDialog(QDialog):
         self.btn_step3 = QPushButton("Run Analysis")
         self.btn_step3.clicked.connect(self._run_step3_analysis)
         step3_layout.addWidget(self.btn_step3)
-        layout.addWidget(step3_group)
+        step3_layout.addStretch()
+        bottom_row.addWidget(self.step3_group, 100)
+        body_layout.addLayout(bottom_row)
 
-        layout.addStretch()
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QScrollArea.NoFrame)
+        self.scroll_area.setWidget(body)
+        layout.addWidget(self.scroll_area, 1)
+
+        self.footer = QWidget()
+        footer_layout = QHBoxLayout(self.footer)
+        self._compact_layout(footer_layout)
+        self.progress_label = QLabel("")
+        footer_layout.addWidget(self.progress_label, 1)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("%p%")
+        footer_layout.addWidget(self.progress_bar, 2)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setToolTip(
+            "Stop master viewshed generation after the current tower finishes."
+        )
+        self.btn_cancel.clicked.connect(self._on_cancel_step2)
+        footer_layout.addWidget(self.btn_cancel)
+        layout.addWidget(self.footer)
+
+        self.combo_pings.layerChanged.connect(self._on_ping_layer_changed)
+        self.dem_layer_combo.layerChanged.connect(self._refresh_layer_combo_tooltips)
+        self.dsm_layer_combo.layerChanged.connect(self._refresh_layer_combo_tooltips)
+        self.combo_pings.layerChanged.connect(self._refresh_layer_combo_tooltips)
+        self._quick_model = None
+        self._quick_force_full = False
+
         self.check_rolling_window.toggled.connect(self._refresh_quick_summary)
         self.check_force_rebuild.toggled.connect(self._refresh_quick_summary)
+        self._refresh_layer_combo_tooltips()
         self._on_ping_layer_changed()
+
+    def _refresh_layer_combo_tooltips(self, _layer=None):
+        for combo in (self.dem_layer_combo, self.dsm_layer_combo, self.combo_pings):
+            layer = combo.currentLayer()
+            combo.setToolTip("" if layer is None else layer.name())
 
     def _log(self, message, level=Qgis.Info):
         QgsMessageLog.logMessage(message, LOG_TAG, level)
@@ -586,44 +654,45 @@ class TAArcViewshedDialog(QDialog):
 
         left, right = self.timeline.handles()
         ids = selected_feature_ids(model, left, right)
-        lines = [
-            "Selected range: {0}".format(selection_clock_range(model, left, right)),
+        line1 = "Selected range: {0} | {1} | Ping count: {2} | Unique site count: {3}".format(
+            selection_clock_range(model, left, right),
             middle_label(model, left, right),
-            "Ping count: {0}".format(len(ids)),
-            "Unique site count: {0}".format(len(unique_sites_in_ids(ping_layer, ids))),
-        ]
+            len(ids),
+            len(unique_sites_in_ids(ping_layer, ids)),
+        )
+        extras = []
         if model.get("binning_off"):
-            lines.append(BINNING_OFF_LINE)
+            extras.append(BINNING_OFF_LINE)
         if not model.get("has_actual"):
-            lines.append(MISSING_ACTUAL_TIMES_LINE)
+            extras.append(MISSING_ACTUAL_TIMES_LINE)
         if model.get("unparseable"):
             if is_full_range(model, left, right):
-                lines.append(
+                extras.append(
                     "{0} ping(s) have unparseable timestamps and stay in a full-range run.".format(
                         model["unparseable"]
                     )
                 )
             else:
-                lines.append(
+                extras.append(
                     "{0} ping(s) with unparseable timestamps are excluded from this selection.".format(
                         model["unparseable"]
                     )
                 )
         anomalies = inspect_selected_features(ping_layer, ids)
         if anomalies["missing_site"]:
-            lines.append("{0} selected ping(s) have no Cell_Site.".format(anomalies["missing_site"]))
+            extras.append("{0} selected ping(s) have no Cell_Site.".format(anomalies["missing_site"]))
         if anomalies["invalid_geometry"]:
-            lines.append(
+            extras.append(
                 "{0} selected ping(s) have invalid geometry.".format(anomalies["invalid_geometry"])
             )
         if anomalies["rejected_fields"]:
-            lines.append(
+            extras.append(
                 "{0} selected ping(s) have unreadable radius or observer_height.".format(
                     anomalies["rejected_fields"]
                 )
             )
         if not ids:
-            lines.append(EMPTY_SELECTION_MESSAGE)
+            extras.append(EMPTY_SELECTION_MESSAGE)
 
         dsm_name = ""
         try:
@@ -632,18 +701,16 @@ class TAArcViewshedDialog(QDialog):
         except Exception:
             dsm_layer = self.dsm_layer_combo.currentLayer()
             dsm_name = dsm_layer.name() if dsm_layer is not None else "(DSM not selected)"
-        lines.append("DSM: {0}".format(dsm_name or "(DSM not selected)"))
 
         if self.check_rolling_window.isChecked():
-            lines.append(
-                "Rolling window: on, Window Size {0} bin(s), step 1 bin.".format(
-                    int(self.spin_window_size.value())
-                )
+            rolling_text = "Rolling window: on, Window Size {0} bin(s), step 1 bin.".format(
+                int(self.spin_window_size.value())
             )
         else:
-            lines.append("Rolling window: off.")
+            rolling_text = "Rolling window: off."
 
         keep = rebuild = new = None
+        master_text = ""
         if ids and dsm_layer is not None:
             try:
                 subset = ping_layer if is_full_range(model, left, right) else build_subset_layer(
@@ -662,13 +729,19 @@ class TAArcViewshedDialog(QDialog):
                 rebuild = len(plan.get("rebuild") or [])
                 new = len(plan.get("new") or [])
             except Exception as exc:
-                lines.append("Masters: plan unavailable ({0}).".format(exc))
+                master_text = "Masters: plan unavailable ({0}).".format(exc)
         if keep is not None:
-            lines.append(
-                "Masters: {0} keep · {1} rebuild · {2} new".format(keep, rebuild, new)
-            )
-        lines.append(SELECTION_APPLIES_LINE)
-        self.lbl_quick_summary.setText("\n".join(lines))
+            master_text = "Masters: {0} keep · {1} rebuild · {2} new".format(keep, rebuild, new)
+
+        line2_parts = [
+            "DSM: {0}".format(dsm_name or "(DSM not selected)"),
+            rolling_text,
+        ]
+        if master_text:
+            line2_parts.append(master_text)
+        line2 = " | ".join(line2_parts)
+        line3_parts = extras + [SELECTION_APPLIES_LINE]
+        self.lbl_quick_summary.setText("\n".join([line1, line2, " | ".join(line3_parts)]))
 
     def _extract_sites(self, ping_layer, dem_layer, suffix, persist=True):
         self.progress_label.setText("Extracting Unique Cell Sites...")
@@ -904,7 +977,9 @@ class TAArcViewshedDialog(QDialog):
                     self,
                     "Analysis Complete",
                     f"Generated arc polygons and clipped viewsheds "
-                    f"using suffix '{suffix}'.",
+                    f"using suffix '{suffix}'.\n"
+                    f"Cutline geometry repairs: {self.engine.cutline_repair_count}; "
+                    f"empty after repair: {self.engine.cutline_empty_after_repair_count}.",
                 )
             else:
                 QMessageBox.critical(

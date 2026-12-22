@@ -769,6 +769,110 @@ def _repair_geometry(geom):
     return geom
 
 
+def _geometry_is_geos_valid(geom):
+    """True when *geom* is non-empty and GEOS-valid."""
+    if geom is None or geom.isEmpty():
+        return False
+    if hasattr(geom, "isGeosValid"):
+        return bool(geom.isGeosValid())
+    return True
+
+
+def _extract_polygonal_geometry(geom, depth=0):
+    """Keep Polygon/MultiPolygon parts and drop line or point fragments."""
+    if geom is None or geom.isEmpty() or depth > 16:
+        return QgsGeometry()
+    flat = QgsWkbTypes.flatType(geom.wkbType())
+    if flat == QgsWkbTypes.Polygon:
+        return QgsGeometry(geom)
+    if flat == QgsWkbTypes.MultiPolygon:
+        return QgsGeometry(geom)
+    if flat != QgsWkbTypes.GeometryCollection:
+        return QgsGeometry()
+
+    polygons = []
+    try:
+        parts = list(geom.asGeometryCollection())
+    except Exception:
+        return QgsGeometry()
+    for part in parts:
+        if part is None or part.isEmpty():
+            continue
+        if part.asWkb() == geom.asWkb():
+            continue
+        extracted = _extract_polygonal_geometry(part, depth + 1)
+        if extracted is None or extracted.isEmpty():
+            continue
+        part_flat = QgsWkbTypes.flatType(extracted.wkbType())
+        if part_flat == QgsWkbTypes.Polygon:
+            polygons.append(extracted.asPolygon())
+        elif part_flat == QgsWkbTypes.MultiPolygon:
+            polygons.extend(extracted.asMultiPolygon())
+    if not polygons:
+        return QgsGeometry()
+    if len(polygons) == 1:
+        return QgsGeometry.fromPolygonXY(polygons[0])
+    return QgsGeometry.fromMultiPolygonXY(polygons)
+
+
+def prepare_cutline_geometry(geom):
+    """
+    Prepare a crop cutline geometry.
+
+    Valid Polygon/MultiPolygon geometry is returned unchanged.
+    Invalid geometry is repaired with makeValid(), then buffer(0) if needed.
+    Returns (prepared, status) where status is valid, repaired, empty, or invalid.
+    """
+    if geom is None or geom.isEmpty():
+        return QgsGeometry(), "empty"
+
+    flat = QgsWkbTypes.flatType(geom.wkbType())
+    if _geometry_is_geos_valid(geom) and flat in (
+        QgsWkbTypes.Polygon,
+        QgsWkbTypes.MultiPolygon,
+    ):
+        return geom, "valid"
+
+    working = geom
+    repaired = False
+    if not _geometry_is_geos_valid(working):
+        repaired = True
+        candidate = None
+        if hasattr(working, "makeValid"):
+            candidate = working.makeValid()
+        if (
+            candidate is None
+            or candidate.isEmpty()
+            or not _geometry_is_geos_valid(candidate)
+        ):
+            try:
+                buffered = working.buffer(0, 5)
+            except Exception:
+                buffered = None
+            if buffered is not None and not buffered.isEmpty():
+                candidate = buffered
+        working = candidate if candidate is not None else QgsGeometry()
+
+    extracted = _extract_polygonal_geometry(working)
+    if extracted is None or extracted.isEmpty() or extracted.area() <= 0.0:
+        return QgsGeometry(), "empty" if repaired else "empty"
+
+    if not _geometry_is_geos_valid(extracted):
+        try:
+            buffered = extracted.buffer(0, 5)
+        except Exception:
+            buffered = None
+        extracted = _extract_polygonal_geometry(buffered)
+        if extracted is None or extracted.isEmpty() or extracted.area() <= 0.0:
+            return QgsGeometry(), "empty"
+        if not _geometry_is_geos_valid(extracted):
+            return extracted, "invalid"
+
+    if not repaired and _geometry_is_geos_valid(geom):
+        return extracted, "valid"
+    return extracted, "repaired"
+
+
 def _arc_timestamp_from_feature(feat, timestamp_field):
     """Normalize ping timestamp values to yyyy-MM-dd HH:mm:ss strings."""
     if not timestamp_field:
@@ -949,6 +1053,8 @@ class TAArcViewshedEngine:
         self.timestamped_viewshed_output_dir = ""
         self.last_viewshed_ta_count = 0
         self.last_viewshed_combined_count = 0
+        self.cutline_repair_count = 0
+        self.cutline_empty_after_repair_count = 0
         self.skipped_master_viewsheds = []
         self.last_master_sync_plan = None
         self._transform_wgs84_to_hk = QgsCoordinateTransform(
@@ -1747,12 +1853,14 @@ class TAArcViewshedEngine:
             warp_kwargs["dstNodata"] = actual_nodata
         return gdal.Warp("", path, **warp_kwargs)
 
-    def _write_cutline_mask(self, feat, crs_authid, mask_vsi_path, window, site, path):
+    def _write_cutline_mask(
+        self, feat, crs_authid, mask_vsi_path, window, site, path, geom=None
+    ):
         """Write a valid non-empty cutline mask. MultiPolygon pockets are stored as MultiPolygon."""
         from osgeo import gdal, ogr, osr
 
-        geom = feat.geometry()
-        geom = _repair_geometry(geom)
+        if geom is None:
+            geom = feat.geometry()
         if geom is None or geom.isEmpty():
             raise RuntimeError(
                 self._crop_failure_message(
@@ -1876,8 +1984,54 @@ class TAArcViewshedEngine:
 
         layer_name, file_stem = _viewshed_layer_names(display_towers, feature_key)
 
+        raw_geom = feat.geometry()
+        if raw_geom is None or raw_geom.isEmpty():
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window,
+                    site,
+                    raster_paths[0],
+                    " Cutline mask geometry is empty.",
+                )
+            )
+        cut_geom, cut_status = prepare_cutline_geometry(raw_geom)
+        if cut_status == "valid":
+            cut_geom = raw_geom
+        elif cut_status == "repaired":
+            self.cutline_repair_count = getattr(self, "cutline_repair_count", 0) + 1
+            self.log(
+                "Window {0} site {1}: cutline geometry was invalid and repaired.".format(
+                    window, site
+                )
+            )
+        elif cut_status == "empty":
+            self.cutline_empty_after_repair_count = (
+                getattr(self, "cutline_empty_after_repair_count", 0) + 1
+            )
+            self.log(
+                "Window {0} site {1}: cutline geometry was empty after repair; "
+                "treated as empty / no line of sight.".format(window, site)
+            )
+            return {
+                "binary": None,
+                "meta": None,
+                "digest": None,
+                "layer_name": layer_name,
+                "file_stem": file_stem,
+                "empty_after_repair": True,
+            }
+        else:
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window,
+                    site,
+                    raster_paths[0],
+                    " Cutline mask geometry is invalid.",
+                )
+            )
+
         # --- Geometry Cache (#2: Eliminates redundant math for stationary/slow targets) ---
-        cache_key = (feat.geometry().asWkt(), tuple(sorted(towers)))
+        cache_key = (cut_geom.asWkt(), tuple(sorted(towers)))
         if not hasattr(self, "_pocket_cache"):
             self._pocket_cache = {}
             
@@ -1895,7 +2049,7 @@ class TAArcViewshedEngine:
         from osgeo import gdal
         import uuid
 
-        bbox = feat.geometry().boundingBox()
+        bbox = cut_geom.boundingBox()
         # Add 1.0 buffer to ensure crop bounding box encompasses cutline
         bbox.grow(max(bbox.width(), bbox.height()) * 0.01 + 1.0)
         minX, maxX, minY, maxY = bbox.xMinimum(), bbox.xMaximum(), bbox.yMinimum(), bbox.yMaximum()
@@ -1904,15 +2058,15 @@ class TAArcViewshedEngine:
         crs_authid = self.dem_layer.crs().authid() if hasattr(self, 'dem_layer') and self.dem_layer else "EPSG:2326"
 
         for tower, path in zip(towers, raster_paths):
-            self._check_master_for_crop(path, feat.geometry(), window, tower)
+            self._check_master_for_crop(path, cut_geom, window, tower)
 
         # Sub-pixel cascade slivers cannot use cropToCutline: GDAL refuses a 0xN raster.
         use_pixel_window = self._cutline_smaller_than_pixel(
-            feat.geometry(), raster_paths[0]
+            cut_geom, raster_paths[0]
         )
         if use_pixel_window:
             minX, minY, maxX, maxY = self._covering_pixel_output_bounds(
-                feat.geometry(), raster_paths[0]
+                cut_geom, raster_paths[0]
             )
         
         # Write mask geometry to an in-memory GeoPackage for GDAL Warp cutline
@@ -1923,7 +2077,13 @@ class TAArcViewshedEngine:
 
         try:
             self._write_cutline_mask(
-                feat, crs_authid, mask_vsi_path, window, site, raster_paths[0]
+                feat,
+                crs_authid,
+                mask_vsi_path,
+                window,
+                site,
+                raster_paths[0],
+                geom=cut_geom,
             )
 
             for tower, path in zip(towers, raster_paths):
@@ -2194,6 +2354,10 @@ class TAArcViewshedEngine:
                         " Viewshed crop returned no result.",
                     )
                 )
+
+            if computed.get("empty_after_repair"):
+                ts_combined_stats[ts_key]["empty"] += 1
+                continue
 
             if skip_empty_combined and not computed["binary"].any():
                 ts_combined_stats[ts_key]["empty"] += 1
@@ -4027,6 +4191,8 @@ class TAArcViewshedEngine:
            group ``Combined Viewshed`` (timestamp subgroups).
         """
         self.dem_layer = dem_layer
+        self.cutline_repair_count = 0
+        self.cutline_empty_after_repair_count = 0
         self.assert_unique_scenario_outputs(suffix=suffix)
 
         self.resolve_master_viewshed_paths(suffix=suffix)
@@ -4125,6 +4291,12 @@ class TAArcViewshedEngine:
             f"Viewshed analysis complete: {ta_count} layer(s) in "
             f"'{ta_group_name}', {combined_count} layer(s) in "
             f"'{combined_group_name}'."
+        )
+        self.log(
+            "Cutline geometry repairs: {0}; empty after repair: {1}.".format(
+                self.cutline_repair_count,
+                self.cutline_empty_after_repair_count,
+            )
         )
         self._apply_default_multicolour_symbology(
             [ta_group_name, combined_group_name]

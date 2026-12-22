@@ -10,7 +10,7 @@
 6. [Opening the plugin](#6-opening-the-plugin)
 7. [Main dialog — Input Setup](#7-main-dialog--input-setup)
 8. [Step 1 — Prepare Cell Site Data](#8-step-1--prepare-cell-site-data)
-9. [Step 2 — Master Viewsheds](#9-step-2--master-viewsheds)
+9. [Step 2 — Select Time Window and Generate Master Viewsheds](#9-step-2--select-time-window-and-generate-master-viewsheds)
 10. [Step 3 — Analysis](#10-step-3--analysis)
 11. [Methodology — geometry, cascade, and viewsheds](#11-methodology--geometry-cascade-and-viewsheds)
 12. [Manage Viewshed Symbology](#12-manage-viewshed-symbology)
@@ -198,7 +198,7 @@ CSV file
    │
    ▼
 ┌─────────────────────────────────────┐
-│  Step 2 — Master Viewsheds          │  → Master Viewshed/ (360° rasters, shared)
+│  Step 2 — Select Time Window and Generate Master Viewsheds │  → Master Viewshed/ (360° rasters, shared)
 └─────────────────────────────────────┘
    │
    ▼
@@ -423,15 +423,15 @@ After Step 1, **Target Ping Layer** is set automatically to the new `Prepared_Pi
 
 ---
 
-## 8.9 Quick Time Window (frontline)
+## 8.9 Time Window
 
-Between Step 1 and Step 2, drag the two handles on the timeline to choose whole time bins. Handles snap to bin boundaries, keep at least one bin, and cannot cross. **Last ping**, **Last 10 min**, **Last 30 min**, **Last 60 min**, and **Full analysis** move the handles. The default after Step 1 is **Full analysis**.
+Inside **Step 2 — Select Time Window and Generate Master Viewsheds**, drag the two handles on the timeline to choose whole time bins. Handles snap to bin boundaries, keep at least one bin, and cannot cross. **Last ping**, **Last 10 min**, **Last 30 min**, **Last 60 min**, and **Full analysis** move the handles. The default after Step 1 is **Full analysis**.
 
-This group is selection only. There is no separate run button. The live summary under the dragger is calculated in memory and states that the selection applies to Step 2 and Step 3. Then run Step 2 and Step 3 as usual. A later Full analysis **Run Analysis** replaces the previous scenario results completely.
+This control is selection only. There is no separate run button. The live summary under the dragger is calculated in memory and states that the selection applies to Step 2 and Step 3. Then run Step 2 and Step 3 as usual. A later Full analysis **Run Analysis** replaces the previous scenario results completely.
 
 ---
 
-## 9. Step 2 — Master Viewsheds
+## 9. Step 2 — Select Time Window and Generate Master Viewsheds
 
 **Purpose:** Generate or reuse **360-degree topographic viewsheds** — one per unique cell site. These are expensive to compute and are cached project-wide.
 

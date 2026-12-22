@@ -411,7 +411,7 @@ class TimelineWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(78)
+        self.setMinimumHeight(56)
         self.setMouseTracking(True)
         self._model = None
         self._left = 0
@@ -443,7 +443,7 @@ class TimelineWidget(QWidget):
         self.update()
 
     def _track_rect(self):
-        return QRect(16, 36, max(40, self.width() - 32), 12)
+        return QRect(16, 26, max(40, self.width() - 32), 10)
 
     def _index_from_x(self, x):
         track = self._track_rect()
@@ -474,7 +474,7 @@ class TimelineWidget(QWidget):
         painter.fillRect(selected, QColor("#2b7cff"))
 
         handle_w = 12
-        handle_h = 28
+        handle_h = 22
         for index in (self._left, self._right):
             x = self._x_from_index(index)
             handle = QRect(x - handle_w // 2, track.center().y() - handle_h // 2, handle_w, handle_h)
@@ -484,19 +484,19 @@ class TimelineWidget(QWidget):
         font = QFont(self.font())
         font.setPointSize(max(8, font.pointSize() - 1))
         painter.setFont(font)
-        painter.drawText(4, 68, end_label(self._model, "left"))
+        painter.drawText(4, 52, end_label(self._model, "left"))
         right_end = end_label(self._model, "right")
-        painter.drawText(self.width() - 8 - painter.fontMetrics().horizontalAdvance(right_end), 68, right_end)
+        painter.drawText(self.width() - 8 - painter.fontMetrics().horizontalAdvance(right_end), 52, right_end)
 
         mid = middle_label(self._model, self._left, self._right)
-        painter.drawText(self.rect().adjusted(0, 2, 0, 0), Qt.AlignHCenter | Qt.AlignTop, mid)
+        painter.drawText(self.rect().adjusted(0, 1, 0, 0), Qt.AlignHCenter | Qt.AlignTop, mid)
 
         if self._drag == "left":
             text = handle_label(self._model, self._left, self._right, "left")
-            painter.drawText(max(4, left_x - 20), 28, text)
+            painter.drawText(max(4, left_x - 20), 22, text)
         elif self._drag == "right":
             text = handle_label(self._model, self._left, self._right, "right")
-            painter.drawText(max(4, right_x - 20), 28, text)
+            painter.drawText(max(4, right_x - 20), 22, text)
 
     def mousePressEvent(self, event):
         if not self._enabled or self._model is None:
