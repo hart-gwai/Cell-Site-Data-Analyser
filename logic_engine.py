@@ -815,48 +815,132 @@ def _extract_polygonal_geometry(geom, depth=0):
     return QgsGeometry.fromMultiPolygonXY(polygons)
 
 
-def prepare_cutline_geometry(geom):
-    """
-    Prepare a crop cutline geometry.
+def _empty_strip_info():
+    return {"rings_removed": 0, "exterior_removed": 0, "interior_removed": 0}
 
-    Valid Polygon/MultiPolygon geometry is returned unchanged.
-    Invalid geometry is repaired with makeValid(), then buffer(0) if needed.
-    Returns (prepared, status) where status is valid, repaired, empty, or invalid.
+
+def _ring_is_degenerate(ring):
     """
+    True when a ring cannot form a cutline component.
+
+    Distinctness uses exact coordinates and ignores only the repeated closing
+    point. A ring is degenerate with fewer than 3 distinct points, or with zero
+    area and at most 3 distinct points. A zero-area bow-tie with 4 distinct
+    points stays for the existing makeValid() repair. Surviving vertices are
+    not snapped, simplified, buffered, or moved.
+    """
+    if not ring:
+        return True
+    pts = list(ring)
+    closed = (
+        len(pts) >= 2
+        and pts[0].x() == pts[-1].x()
+        and pts[0].y() == pts[-1].y()
+    )
+    body = pts[:-1] if closed else pts
+    distinct = []
+    for point in body:
+        key = (point.x(), point.y())
+        if key not in distinct:
+            distinct.append(key)
+    if len(distinct) < 3:
+        return True
+    try:
+        area = QgsGeometry.fromPolygonXY([pts]).area()
+    except Exception:
+        return True
+    return area == 0.0 and len(distinct) <= 3
+
+
+def _polygon_parts(geom):
+    """Return Polygon parts as lists of rings, or None when *geom* is not polygonal."""
     if geom is None or geom.isEmpty():
-        return QgsGeometry(), "empty"
-
+        return []
     flat = QgsWkbTypes.flatType(geom.wkbType())
-    if _geometry_is_geos_valid(geom) and flat in (
-        QgsWkbTypes.Polygon,
-        QgsWkbTypes.MultiPolygon,
+    if flat == QgsWkbTypes.Polygon:
+        polygon = geom.asPolygon()
+        return [polygon] if polygon else []
+    if flat == QgsWkbTypes.MultiPolygon:
+        return list(geom.asMultiPolygon() or [])
+    return None
+
+
+def _geometry_from_polygon_parts(parts, as_multi):
+    if not parts:
+        return QgsGeometry()
+    if as_multi or len(parts) > 1:
+        return QgsGeometry.fromMultiPolygonXY(parts)
+    return QgsGeometry.fromPolygonXY(parts[0])
+
+
+def strip_degenerate_rings(geom):
+    """
+    Drop degenerate rings from Polygon/MultiPolygon geometry.
+
+    Degenerate interior rings are removed and every other ring is kept
+    vertex-for-vertex. A part whose exterior ring is degenerate is dropped.
+    Returns (geometry, exterior_removed, interior_removed). Unchanged input is
+    returned as the original object.
+    """
+    parts = _polygon_parts(geom)
+    if parts is None:
+        return geom, 0, 0
+
+    kept = []
+    exterior_removed = 0
+    interior_removed = 0
+    for polygon in parts:
+        if not polygon:
+            exterior_removed += 1
+            continue
+        exterior = polygon[0]
+        if _ring_is_degenerate(exterior):
+            exterior_removed += 1
+            continue
+        kept_rings = [exterior]
+        for hole in polygon[1:]:
+            if _ring_is_degenerate(hole):
+                interior_removed += 1
+            else:
+                kept_rings.append(hole)
+        kept.append(kept_rings)
+
+    if exterior_removed == 0 and interior_removed == 0:
+        return geom, 0, 0
+    as_multi = QgsWkbTypes.flatType(geom.wkbType()) == QgsWkbTypes.MultiPolygon
+    return (
+        _geometry_from_polygon_parts(kept, as_multi),
+        exterior_removed,
+        interior_removed,
+    )
+
+
+def _add_strip_counts(info, exterior_removed, interior_removed):
+    info["exterior_removed"] += exterior_removed
+    info["interior_removed"] += interior_removed
+    info["rings_removed"] += exterior_removed + interior_removed
+
+
+def _repair_invalid_cutline_geometry(geom):
+    """Run the existing makeValid() / buffer(0) repair and keep polygonal parts."""
+    candidate = None
+    if hasattr(geom, "makeValid"):
+        candidate = geom.makeValid()
+    if (
+        candidate is None
+        or candidate.isEmpty()
+        or not _geometry_is_geos_valid(candidate)
     ):
-        return geom, "valid"
-
-    working = geom
-    repaired = False
-    if not _geometry_is_geos_valid(working):
-        repaired = True
-        candidate = None
-        if hasattr(working, "makeValid"):
-            candidate = working.makeValid()
-        if (
-            candidate is None
-            or candidate.isEmpty()
-            or not _geometry_is_geos_valid(candidate)
-        ):
-            try:
-                buffered = working.buffer(0, 5)
-            except Exception:
-                buffered = None
-            if buffered is not None and not buffered.isEmpty():
-                candidate = buffered
-        working = candidate if candidate is not None else QgsGeometry()
-
+        try:
+            buffered = geom.buffer(0, 5)
+        except Exception:
+            buffered = None
+        if buffered is not None and not buffered.isEmpty():
+            candidate = buffered
+    working = candidate if candidate is not None else QgsGeometry()
     extracted = _extract_polygonal_geometry(working)
     if extracted is None or extracted.isEmpty() or extracted.area() <= 0.0:
-        return QgsGeometry(), "empty" if repaired else "empty"
-
+        return QgsGeometry(), "empty"
     if not _geometry_is_geos_valid(extracted):
         try:
             buffered = extracted.buffer(0, 5)
@@ -867,10 +951,97 @@ def prepare_cutline_geometry(geom):
             return QgsGeometry(), "empty"
         if not _geometry_is_geos_valid(extracted):
             return extracted, "invalid"
-
-    if not repaired and _geometry_is_geos_valid(geom):
-        return extracted, "valid"
     return extracted, "repaired"
+
+
+def prepare_cutline_geometry(geom):
+    """
+    Prepare a crop cutline geometry.
+
+    Degenerate rings are stripped first, even when isGeosValid() is true.
+    Remaining invalid geometry is repaired with makeValid(), then buffer(0).
+    Rings are stripped again if repair produced a degenerate ring.
+    Valid Polygon/MultiPolygon geometry with no degenerate ring is returned
+    unchanged. Returns (prepared, status, strip_info) where status is valid,
+    repaired, empty, or invalid.
+    """
+    info = _empty_strip_info()
+    if geom is None or geom.isEmpty():
+        return QgsGeometry(), "empty", info
+
+    working = geom
+    stripped_first = False
+    flat = QgsWkbTypes.flatType(working.wkbType())
+    if flat in (QgsWkbTypes.Polygon, QgsWkbTypes.MultiPolygon):
+        working, ext_n, int_n = strip_degenerate_rings(working)
+        _add_strip_counts(info, ext_n, int_n)
+        stripped_first = info["rings_removed"] > 0
+        if working is None or working.isEmpty():
+            return QgsGeometry(), "empty", info
+        # Bow-tie exteriors can have area 0; leave those for makeValid()/buffer(0).
+        if stripped_first and working.area() <= 0.0:
+            return QgsGeometry(), "empty", info
+
+    if (
+        not stripped_first
+        and _geometry_is_geos_valid(working)
+        and flat in (QgsWkbTypes.Polygon, QgsWkbTypes.MultiPolygon)
+    ):
+        return geom, "valid", info
+
+    repaired = stripped_first
+    if not _geometry_is_geos_valid(working):
+        working, repair_status = _repair_invalid_cutline_geometry(working)
+        if repair_status == "empty":
+            return QgsGeometry(), "empty", info
+        if repair_status == "invalid":
+            stripped, ext_n, int_n = strip_degenerate_rings(working)
+            _add_strip_counts(info, ext_n, int_n)
+            if stripped is None or stripped.isEmpty() or stripped.area() <= 0.0:
+                return QgsGeometry(), "empty", info
+            if not _geometry_is_geos_valid(stripped):
+                return stripped, "invalid", info
+            working = stripped
+        else:
+            repaired = True
+            extracted = _extract_polygonal_geometry(working)
+            if extracted is None or extracted.isEmpty() or extracted.area() <= 0.0:
+                return QgsGeometry(), "empty", info
+            working = extracted
+
+    extracted = _extract_polygonal_geometry(working)
+    if extracted is None or extracted.isEmpty() or extracted.area() <= 0.0:
+        return QgsGeometry(), "empty", info
+
+    stripped, ext_n, int_n = strip_degenerate_rings(extracted)
+    _add_strip_counts(info, ext_n, int_n)
+    if stripped is None or stripped.isEmpty() or stripped.area() <= 0.0:
+        return QgsGeometry(), "empty", info
+    if not _geometry_is_geos_valid(stripped):
+        try:
+            buffered = stripped.buffer(0, 5)
+        except Exception:
+            buffered = None
+        extracted = _extract_polygonal_geometry(buffered)
+        if extracted is None or extracted.isEmpty() or extracted.area() <= 0.0:
+            return QgsGeometry(), "empty", info
+        stripped, ext_n, int_n = strip_degenerate_rings(extracted)
+        _add_strip_counts(info, ext_n, int_n)
+        if stripped is None or stripped.isEmpty() or stripped.area() <= 0.0:
+            return QgsGeometry(), "empty", info
+        if not _geometry_is_geos_valid(stripped):
+            return stripped, "invalid", info
+        repaired = True
+    working = stripped
+
+    if (
+        not repaired
+        and info["rings_removed"] == 0
+        and _geometry_is_geos_valid(geom)
+        and flat in (QgsWkbTypes.Polygon, QgsWkbTypes.MultiPolygon)
+    ):
+        return geom, "valid", info
+    return working, "repaired", info
 
 
 def _arc_timestamp_from_feature(feat, timestamp_field):
@@ -1994,17 +2165,38 @@ class TAArcViewshedEngine:
                     " Cutline mask geometry is empty.",
                 )
             )
-        cut_geom, cut_status = prepare_cutline_geometry(raw_geom)
+        prepared = prepare_cutline_geometry(raw_geom)
+        cut_geom, cut_status = prepared[0], prepared[1]
+        cut_info = prepared[2] if len(prepared) > 2 else _empty_strip_info()
+        rings_removed = int(cut_info.get("rings_removed") or 0)
+        exterior_removed = int(cut_info.get("exterior_removed") or 0)
+        interior_removed = int(cut_info.get("interior_removed") or 0)
         if cut_status == "valid":
             cut_geom = raw_geom
         elif cut_status == "repaired":
             self.cutline_repair_count = getattr(self, "cutline_repair_count", 0) + 1
-            self.log(
-                "Window {0} site {1}: cutline geometry was invalid and repaired.".format(
-                    window, site
+            if rings_removed:
+                self.log(
+                    "Window {0} site {1}: cutline geometry stripped {2} degenerate "
+                    "ring(s) ({3} exterior, {4} interior) and repaired.".format(
+                        window, site, rings_removed, exterior_removed, interior_removed
+                    )
                 )
-            )
+            else:
+                self.log(
+                    "Window {0} site {1}: cutline geometry was invalid and repaired.".format(
+                        window, site
+                    )
+                )
         elif cut_status == "empty":
+            if rings_removed:
+                self.cutline_repair_count = getattr(self, "cutline_repair_count", 0) + 1
+                self.log(
+                    "Window {0} site {1}: cutline geometry stripped {2} degenerate "
+                    "ring(s) ({3} exterior, {4} interior).".format(
+                        window, site, rings_removed, exterior_removed, interior_removed
+                    )
+                )
             self.cutline_empty_after_repair_count = (
                 getattr(self, "cutline_empty_after_repair_count", 0) + 1
             )

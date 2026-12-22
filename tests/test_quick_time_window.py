@@ -1355,7 +1355,11 @@ def run_tests():
         original_prepare = logic_mod.prepare_cutline_geometry
 
         def leave_invalid(geom):
-            return geom, "invalid"
+            return geom, "invalid", {
+                "rings_removed": 0,
+                "exterior_removed": 0,
+                "interior_removed": 0,
+            }
 
         logic_mod.prepare_cutline_geometry = leave_invalid
         loud_ok = False
@@ -1387,6 +1391,250 @@ def run_tests():
             loud_ok,
             loud_msg[:240],
         )
+
+        def make_crop_feature(geom, site, timestamp):
+            layer = QgsVectorLayer("Polygon?crs=EPSG:2326", "cutline", "memory")
+            provider = layer.dataProvider()
+            provider.addAttributes(
+                [
+                    QgsField("Cell_Site", QVariant.String),
+                    QgsField("Timestamp", QVariant.String),
+                ]
+            )
+            layer.updateFields()
+            feat = QgsFeature(layer.fields())
+            feat.setGeometry(geom)
+            feat.setAttributes([site, timestamp])
+            provider.addFeature(feat)
+            return next(layer.getFeatures())
+
+        def ring_xy(ring):
+            return [(point.x(), point.y()) for point in ring]
+
+        crop_engine.log = capture_log
+        # Real Pok Fu Lam holes are GEOS-valid 4-point spikes: one near-repeated
+        # vertex, 3 exact distinct points, zero area. Exact repeated points are
+        # GEOS-invalid in this QGIS, so the old isGeosValid() repair would not
+        # see this shape.
+        exact = QgsGeometry.fromWkt(
+            "POLYGON((832050 812740, 832130 812740, 832130 812810, "
+            "832050 812810, 832050 812740),"
+            "(832112.4960302181 812790.2177927046, 832112.4960302176 812790.2177927045, "
+            "832106.2521683407 812787.4704277252, 832112.4960302181 812790.2177927046),"
+            "(832092.4960302181 812770.2177927046, 832092.4960302176 812770.2177927045, "
+            "832086.2521683407 812767.4704277252, 832092.4960302181 812770.2177927046))"
+        )
+        no_holes = QgsGeometry.fromWkt(
+            "POLYGON((832050 812740, 832130 812740, 832130 812810, "
+            "832050 812810, 832050 812740))"
+        )
+        spike_master = os.path.join(crop_dir, "SITE_A_spike_viewshed.tif")
+        write_raster(
+            spike_master,
+            1,
+            2326,
+            (832000, 812900),
+            10,
+            20,
+            nodata=255,
+            dtype=gdal.GDT_Byte,
+        )
+        previous_master = crop_engine.master_viewshed_paths["SITE_A"]
+        crop_engine.master_viewshed_paths["SITE_A"] = spike_master
+        exact_feat = make_crop_feature(exact, "SITE_A", "2026-12-14 21:52-21:54")
+        clean_feat = make_crop_feature(no_holes, "SITE_A", "2026-12-14 21:52-21:54")
+        crop_engine.cutline_repair_count = 0
+        crop_engine.cutline_empty_after_repair_count = 0
+        repair_logs[:] = []
+        exact_ok = False
+        exact_msg = ""
+        try:
+            from cell_site_data_analyser.logic_engine import prepare_cutline_geometry
+
+            prepared, status, info = prepare_cutline_geometry(exact)
+            exact_crop = crop_engine._compute_clipped_viewshed_binary(
+                exact_feat,
+                "ta",
+                12,
+                ["SITE_A"],
+                ["SITE_A"],
+                crop_dir,
+                "2026-12-14 21_52-21_54",
+                "SITE_A",
+            )
+            clean_crop = crop_engine._compute_clipped_viewshed_binary(
+                clean_feat,
+                "ta",
+                13,
+                ["SITE_A"],
+                ["SITE_A"],
+                crop_dir,
+                "2026-12-14 21_52-21_54",
+                "SITE_A",
+            )
+            exterior_same = ring_xy(prepared.asPolygon()[0]) == ring_xy(no_holes.asPolygon()[0])
+            exact_ok = (
+                exact.isGeosValid()
+                and status == "repaired"
+                and info.get("interior_removed") == 2
+                and info.get("exterior_removed") == 0
+                and prepared.isGeosValid()
+                and len(prepared.asPolygon()) == 1
+                and exterior_same
+                and exact_crop is not None
+                and exact_crop["binary"] is not None
+                and exact_crop["digest"] == clean_crop["digest"]
+                and list(exact_crop["meta"]["geotransform"])
+                == list(clean_crop["meta"]["geotransform"])
+                and crop_engine.cutline_repair_count == 1
+                and any(
+                    "SITE_A" in item
+                    and "2026-12-14 21_52-21_54" in item
+                    and "degenerate" in item
+                    and "2" in item
+                    for item in repair_logs
+                )
+            )
+            exact_msg = "geos={0}; status={1}; info={2}; rings={3}; count={4}; logs={5}".format(
+                exact.isGeosValid(),
+                status,
+                info,
+                None if prepared.isEmpty() else len(prepared.asPolygon()),
+                crop_engine.cutline_repair_count,
+                repair_logs[:2],
+            )
+        except Exception as exc:
+            exact_msg = str(exc)
+        crop_engine.master_viewshed_paths["SITE_A"] = previous_master
+        record(
+            35,
+            "GEOS-valid polygon with two degenerate interior rings crops after both holes are stripped",
+            exact_ok,
+            exact_msg[:240],
+        )
+
+        multi = QgsGeometry.fromWkt(
+            "MULTIPOLYGON("
+            "((836210 820410, 836210 820410, 836230 820430, 836210 820410)),"
+            "((836250 820450, 836350 820450, 836350 820550, 836250 820550, 836250 820450))"
+            ")"
+        )
+        survivor = QgsGeometry.fromWkt(
+            "POLYGON((836250 820450, 836350 820450, 836350 820550, "
+            "836250 820550, 836250 820450))"
+        )
+        multi_layer = QgsVectorLayer("MultiPolygon?crs=EPSG:2326", "multibad", "memory")
+        multi_provider = multi_layer.dataProvider()
+        multi_provider.addAttributes(
+            [
+                QgsField("Participating_Towers", QVariant.String),
+                QgsField("Timestamp", QVariant.String),
+            ]
+        )
+        multi_layer.updateFields()
+        multi_feat = QgsFeature(multi_layer.fields())
+        multi_feat.setGeometry(multi)
+        multi_feat.setAttributes(["SITE_A", "2026-12-14 10:00:00"])
+        multi_provider.addFeature(multi_feat)
+        multi_feat = next(multi_layer.getFeatures())
+        survivor_feat = make_crop_feature(survivor, "SITE_A", "2026-12-14 10:00:00")
+        crop_engine.cutline_repair_count = 0
+        crop_engine.cutline_empty_after_repair_count = 0
+        repair_logs[:] = []
+        multi_ok = False
+        multi_msg = ""
+        try:
+            from cell_site_data_analyser.logic_engine import prepare_cutline_geometry
+
+            prepared, status, info = prepare_cutline_geometry(multi)
+            multi_crop = crop_engine._compute_clipped_viewshed_binary(
+                multi_feat,
+                "cascade",
+                14,
+                ["SITE_A"],
+                ["SITE_A"],
+                crop_dir,
+                "2026-12-14 10_00",
+                "SITE_A",
+            )
+            survivor_crop = crop_engine._compute_clipped_viewshed_binary(
+                survivor_feat,
+                "ta",
+                15,
+                ["SITE_A"],
+                ["SITE_A"],
+                crop_dir,
+                "2026-12-14 10_00",
+                "SITE_A",
+            )
+            multi_ok = (
+                status == "repaired"
+                and info.get("exterior_removed") == 1
+                and multi_crop is not None
+                and multi_crop["digest"] == survivor_crop["digest"]
+                and list(multi_crop["binary"].shape) == list(survivor_crop["binary"].shape)
+                and crop_engine.cutline_repair_count == 1
+                and any("SITE_A" in item and "degenerate" in item for item in repair_logs)
+            )
+            multi_msg = "status={0}; info={1}; count={2}; logs={3}".format(
+                status, info, crop_engine.cutline_repair_count, repair_logs[:2]
+            )
+        except Exception as exc:
+            multi_msg = str(exc)
+        record(
+            36,
+            "Degenerate exterior MultiPolygon part is dropped and the surviving part crops unchanged",
+            multi_ok,
+            multi_msg[:240],
+        )
+
+        empty_ext = QgsGeometry.fromWkt(
+            "POLYGON((836250 820450, 836250 820450, 836270 820470, 836250 820450))"
+        )
+        empty_ext_feat = make_crop_feature(empty_ext, "SITE_A", "2026-12-14 10:00:00")
+        crop_engine.cutline_repair_count = 0
+        crop_engine.cutline_empty_after_repair_count = 0
+        repair_logs[:] = []
+        empty_ext_ok = False
+        empty_ext_msg = ""
+        try:
+            empty_ext_crop = crop_engine._compute_clipped_viewshed_binary(
+                empty_ext_feat,
+                "ta",
+                16,
+                ["SITE_A"],
+                ["SITE_A"],
+                crop_dir,
+                "2026-12-14 10_00",
+                "SITE_A",
+            )
+            empty_ext_ok = (
+                empty_ext_crop is not None
+                and empty_ext_crop.get("empty_after_repair")
+                and empty_ext_crop.get("binary") is None
+                and crop_engine.cutline_empty_after_repair_count == 1
+                and any(
+                    "empty after repair" in item and "SITE_A" in item
+                    for item in repair_logs
+                )
+                and any("degenerate" in item and "SITE_A" in item for item in repair_logs)
+            )
+            empty_ext_msg = "empty={0}; empty_count={1}; repair_count={2}; logs={3}".format(
+                empty_ext_crop.get("empty_after_repair") if empty_ext_crop else None,
+                crop_engine.cutline_empty_after_repair_count,
+                crop_engine.cutline_repair_count,
+                repair_logs[:3],
+            )
+        except Exception as exc:
+            empty_ext_msg = str(exc)
+        record(
+            37,
+            "Polygon whose only exterior ring is degenerate is logged and counted as empty-after-repair",
+            empty_ext_ok,
+            empty_ext_msg[:240],
+        )
+
+        crop_engine.log = original_log
 
         RESULTS.append(
             (
