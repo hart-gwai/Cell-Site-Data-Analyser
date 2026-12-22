@@ -824,10 +824,10 @@ def _ring_is_degenerate(ring):
     True when a ring cannot form a cutline component.
 
     Distinctness uses exact coordinates and ignores only the repeated closing
-    point. A ring is degenerate with fewer than 3 distinct points, or with zero
-    area and at most 3 distinct points. A zero-area bow-tie with 4 distinct
-    points stays for the existing makeValid() repair. Surviving vertices are
-    not snapped, simplified, buffered, or moved.
+    point. A ring is degenerate with fewer than 3 distinct points, or with
+    area < 1e-6 m² and at most 3 distinct points. A near-zero-area bow-tie
+    with 4 or more distinct points stays for the existing makeValid() repair.
+    Surviving vertices are not snapped, simplified, buffered, or moved.
     """
     if not ring:
         return True
@@ -849,7 +849,7 @@ def _ring_is_degenerate(ring):
         area = QgsGeometry.fromPolygonXY([pts]).area()
     except Exception:
         return True
-    return area == 0.0 and len(distinct) <= 3
+    return area < 1e-6 and len(distinct) <= 3
 
 
 def _polygon_parts(geom):
