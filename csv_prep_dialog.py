@@ -66,6 +66,7 @@ class CsvPrepDialog(QDialog):
             pass
         self._column_names = []
         self._csv_path = ""
+        self.prepared_layer = None
 
         self.setWindowTitle("Prepare Cell Site Data")
         self.setMinimumWidth(750)
@@ -486,6 +487,11 @@ class CsvPrepDialog(QDialog):
             if dsm_layer is None:
                 raise ValueError("DSM (roof/surface) is not selected.")
 
+            from .csv_prep_engine import validate_time_bin_minutes
+
+            validate_time_bin_minutes(int(self.spin_time_bin.value()))
+
+            self.prepared_layer = None
             ping_layer = self.engine.prepare_layer(
                 source,
                 mapping,
@@ -522,6 +528,7 @@ class CsvPrepDialog(QDialog):
                 "Prepare Cell Site Data Complete",
                 complete_text,
             )
+            self.prepared_layer = ping_layer
             self.accept()
 
         except Exception as exc:

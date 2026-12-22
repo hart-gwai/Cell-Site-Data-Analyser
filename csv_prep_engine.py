@@ -61,6 +61,33 @@ PROP_STEP1_DSM_NAME = "cell_site_analyser/step1_dsm_name"
 STEP1_DSM_MISSING_MESSAGE = (
     "Step 1 DSM layer is missing. Re-run Step 1 and select DSM (roof/surface)."
 )
+PROP_BIN_ACTUAL_PING_RANGES = "cell_site_analyser/bin_actual_ping_ranges"
+PROP_ACTUAL_FIRST_PING = "cell_site_analyser/actual_first_ping"
+PROP_ACTUAL_LAST_PING = "cell_site_analyser/actual_last_ping"
+PREPARED_CUSTOM_PROPERTIES = (
+    "cell_site_analyser/time_bin_minutes",
+    PROP_BIN_ACTUAL_PING_RANGES,
+    PROP_ACTUAL_FIRST_PING,
+    PROP_ACTUAL_LAST_PING,
+    PROP_STEP1_DSM_LAYER_ID,
+    PROP_STEP1_DSM_SOURCE,
+    PROP_STEP1_DSM_NAME,
+)
+ALLOWED_TIME_BIN_MINUTES = (0, 1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60)
+TIME_BIN_SIZE_ERROR = (
+    "Time Bin Size must be 0, 1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30 or 60 minutes."
+)
+
+
+def validate_time_bin_minutes(time_bin_minutes):
+    """Return the integer bin size, or raise if it is not an allowed value."""
+    try:
+        value = int(time_bin_minutes)
+    except (TypeError, ValueError):
+        raise ValueError(TIME_BIN_SIZE_ERROR)
+    if value not in ALLOWED_TIME_BIN_MINUTES:
+        raise ValueError(TIME_BIN_SIZE_ERROR)
+    return value
 
 
 def _scenario_output_dir(suffix=""):
@@ -360,6 +387,85 @@ def _format_timestamp(value):
         return dt.strftime("%Y-%m-%d %H:%M:%S")
 
     return text
+
+
+def _floor_timestamp_to_bin(dt, bin_minutes):
+    """Floor a datetime to the Step 1 fixed-clock bin start."""
+    from datetime import timedelta
+
+    unit = int(bin_minutes) if bin_minutes else 1
+    if unit <= 0:
+        unit = 1
+    minute_offset = dt.minute % unit
+    return dt - timedelta(
+        minutes=minute_offset,
+        seconds=dt.second,
+        microseconds=dt.microsecond,
+    )
+
+
+def compute_bin_actual_ping_ranges(features, bin_minutes):
+    """
+    Map each bin-start 'yyyy-MM-dd HH:mm' to [first_ping, last_ping].
+
+    Uses the same fixed-clock flooring rule as Step 1 time binning.
+    When binning is off, ranges are stored in 1-minute units.
+    """
+    ranges = {}
+    first_all = None
+    last_all = None
+    for feat in features:
+        raw = feat[OUT_TIMESTAMP] if hasattr(feat, "__getitem__") else None
+        dt = _parse_timestamp_text(raw)
+        if dt is None:
+            continue
+        key = _floor_timestamp_to_bin(dt, bin_minutes).strftime("%Y-%m-%d %H:%M")
+        stamp = dt.strftime("%Y-%m-%d %H:%M:%S")
+        current = ranges.get(key)
+        if current is None:
+            ranges[key] = [stamp, stamp]
+        else:
+            if stamp < current[0]:
+                current[0] = stamp
+            if stamp > current[1]:
+                current[1] = stamp
+        if first_all is None or stamp < first_all:
+            first_all = stamp
+        if last_all is None or stamp > last_all:
+            last_all = stamp
+    return ranges, first_all, last_all
+
+
+def store_actual_ping_ranges(layer, features, bin_minutes):
+    """Write actual ping-time ranges onto a prepared layer as custom properties."""
+    import json
+
+    ranges, first_all, last_all = compute_bin_actual_ping_ranges(features, bin_minutes)
+    layer.setCustomProperty(PROP_BIN_ACTUAL_PING_RANGES, json.dumps(ranges, sort_keys=True))
+    if first_all:
+        layer.setCustomProperty(PROP_ACTUAL_FIRST_PING, first_all)
+    if last_all:
+        layer.setCustomProperty(PROP_ACTUAL_LAST_PING, last_all)
+    return ranges
+
+
+def copy_prepared_custom_properties(source_layer, target_layer):
+    """Copy Step 1 custom properties onto an internal subset layer."""
+    if source_layer is None or target_layer is None:
+        return
+    for key in PREPARED_CUSTOM_PROPERTIES:
+        value = source_layer.customProperty(key)
+        if value not in (None, ""):
+            target_layer.setCustomProperty(key, value)
+
+
+def is_prepared_ping_layer(layer):
+    """True when *layer* looks like a Step 1 Prepared_Ping_Layer."""
+    if layer is None or not layer.isValid():
+        return False
+    if not str(layer.name() or "").startswith(PREPARED_LAYER_NAME):
+        return False
+    return layer.fields().indexOf(OUT_OBSERVER_H) >= 0
 
 
 def _parse_timestamp_text(text):
@@ -934,6 +1040,7 @@ class CsvPrepEngine:
         """
         del observer_height_mode, default_observer_agl
         self.last_height_check = None
+        time_bin_minutes = validate_time_bin_minutes(time_bin_minutes)
 
         if source_layer is None or not source_layer.isValid():
             raise ValueError("Source layer is invalid.")
@@ -1160,6 +1267,7 @@ class CsvPrepEngine:
             )
             out_features.append(out_feat)
 
+        raw_features_for_ranges = list(out_features)
         if time_bin_minutes > 0:
             out_features = self._apply_time_binning(out_features, time_bin_minutes, out_layer.fields())
 
@@ -1225,9 +1333,10 @@ class CsvPrepEngine:
             try:
                 os.remove(output_path)
             except OSError:
-                import time
-                base, ext = os.path.splitext(output_path)
-                output_path = f"{base}_{int(time.time())}{ext}"
+                raise RuntimeError(
+                    "Cannot write {0}. It may be locked or open in another program. "
+                    "Close anything using it and press Run Analysis again.".format(output_path)
+                )
 
         processing.run(
             "native:savefeatures",
@@ -1245,6 +1354,7 @@ class CsvPrepEngine:
             "cell_site_analyser/time_bin_minutes",
             int(time_bin_minutes or 0),
         )
+        store_actual_ping_ranges(saved_layer, raw_features_for_ranges, time_bin_minutes)
         remember_step1_dsm(saved_layer, dsm_layer)
 
         QgsProject.instance().addMapLayer(saved_layer, False)

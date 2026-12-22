@@ -837,14 +837,6 @@ def _write_cascade_pockets_to_gpkg(pockets, output_path, layer_name):
     """
     from osgeo import ogr, osr
 
-    if os.path.isfile(output_path):
-        try:
-            os.remove(output_path)
-        except OSError:
-            import time
-            base, ext = os.path.splitext(output_path)
-            output_path = f"{base}_{int(time.time())}{ext}"
-
     driver = ogr.GetDriverByName("GPKG")
     if driver is None:
         raise RuntimeError("OGR GeoPackage driver is not available.")
@@ -984,6 +976,61 @@ class TAArcViewshedEngine:
         layers = QgsProject.instance().mapLayersByName(name)
         return layers[0] if layers else None
 
+    def _layer_tree_node_name(self, node):
+        if node is None:
+            return ""
+        name = getattr(node, "name", "")
+        if callable(name):
+            name = name()
+        return str(name or "")
+
+    def find_groups_by_exact_name(self, group_name):
+        """Return every layer-tree group whose name matches *group_name* exactly."""
+        found = []
+
+        def walk(node):
+            for child in node.children():
+                if hasattr(child, "children") and not hasattr(child, "layer"):
+                    if self._layer_tree_node_name(child) == group_name:
+                        found.append(child)
+                    walk(child)
+
+        walk(QgsProject.instance().layerTreeRoot())
+        return found
+
+    def find_unique_group_by_name(self, group_name):
+        matches = self.find_groups_by_exact_name(group_name)
+        if len(matches) > 1:
+            raise RuntimeError(
+                "More than one group named '{0}' exists. Remove the duplicate and try again.".format(
+                    group_name
+                )
+            )
+        return matches[0] if matches else None
+
+    def find_unique_layer_by_name(self, name):
+        layers = QgsProject.instance().mapLayersByName(name)
+        if len(layers) > 1:
+            raise RuntimeError(
+                "More than one layer named '{0}' exists. Remove the duplicate and try again.".format(
+                    name
+                )
+            )
+        return layers[0] if layers else None
+
+    def assert_unique_scenario_outputs(self, suffix=""):
+        for name in (
+            "Viewshed arcs{0}".format(suffix),
+            "Combined Viewshed{0}".format(suffix),
+            "Cell Site Arcs{0}".format(suffix),
+            "Overlapped Cell Site Arcs{0}".format(suffix),
+            "Unique_Cell_Sites{0}".format(suffix),
+        ):
+            if name.startswith("Viewshed") or name.startswith("Combined"):
+                self.find_unique_group_by_name(name)
+            else:
+                self.find_unique_layer_by_name(name)
+
     def find_ta_polygons_layer(self):
         """Original TA arc polygon layer from Step 3."""
         return self.find_layer_by_name(LAYER_TA_POLYGONS)
@@ -1101,17 +1148,19 @@ class TAArcViewshedEngine:
             raise RuntimeError(f"Failed to load processing output: {output}")
         raise RuntimeError(f"Unexpected processing output type: {type(output)!r}")
 
-    def _master_viewshed_output_dir(self, suffix=""):
+    def _master_viewshed_output_dir(self, suffix="", create=True):
         """
         Shared project-level folder for master viewsheds.
 
         Masters are tower/DEM coverage assets, not scenario-scoped. The suffix
         argument is ignored and kept only for call-site compatibility.
+        Preview Sync and the live summary pass create=False so they write nothing.
         """
         del suffix
         project_dir = self._project_output_dir()
         output_dir = os.path.join(project_dir, GROUP_MASTER_VIEWSHEDS)
-        os.makedirs(output_dir, exist_ok=True)
+        if create:
+            os.makedirs(output_dir, exist_ok=True)
         return output_dir
 
     def _master_viewshed_group_name(self, suffix=""):
@@ -1145,33 +1194,150 @@ class TAArcViewshedEngine:
         """Legacy alias for combined viewshed output folder."""
         return self._combined_viewshed_output_dir()
 
+    def _locked_gpkg_message(self, path):
+        return (
+            "Cannot write {0}. It may be locked or open in another program. "
+            "Close anything using it and press Run Analysis again.".format(path)
+        )
+
+    def _release_vector_layer_handle(self, layer):
+        import gc
+
+        if layer is None:
+            return
+        try:
+            if layer.isValid():
+                layer.reload()
+        except Exception:
+            pass
+        gc.collect()
+        QgsApplication.processEvents()
+
+    def _unload_project_layer_for_path(self, layer_name):
+        import gc
+
+        existing = self.find_layer_by_name(layer_name)
+        placement = None
+        visible = False
+        if existing is not None and existing.isValid():
+            node = QgsProject.instance().layerTreeRoot().findLayer(existing.id())
+            if node is not None:
+                visible = node.itemVisibilityChecked()
+                parent = node.parent()
+                placement = parent
+            self._release_vector_layer_handle(existing)
+            QgsProject.instance().removeMapLayer(existing.id())
+        existing = None
+        gc.collect()
+        QgsApplication.processEvents()
+        return placement, visible
+
+    def _gpkg_is_readable(self, path):
+        import gc
+
+        if not path or not os.path.isfile(path):
+            return False
+        layer = QgsVectorLayer(path, "gpkg_check", "ogr")
+        ok = bool(layer is not None and layer.isValid())
+        self._release_vector_layer_handle(layer)
+        layer = None
+        gc.collect()
+        return ok
+
+    def _replace_gpkg_from_temp(self, temp_path, output_path, layer_name, layer_visible=False):
+        """Replace *output_path* with *temp_path*. Never overwrite bytes in place."""
+        import gc
+        import shutil
+
+        placement = None
+        visible = layer_visible
+        backup_path = None
+        original_existed = os.path.isfile(output_path)
+        if original_existed:
+            placement, visible = self._unload_project_layer_for_path(layer_name)
+            gc.collect()
+            backup_path = output_path + ".csa_bak.gpkg"
+            shutil.copyfile(output_path, backup_path)
+            try:
+                os.remove(output_path)
+            except OSError:
+                restored = QgsVectorLayer(output_path, layer_name, "ogr")
+                if restored.isValid():
+                    self._add_layer_at_project_root(restored, visible=visible)
+                if os.path.isfile(backup_path):
+                    try:
+                        os.remove(backup_path)
+                    except OSError:
+                        pass
+                raise RuntimeError(self._locked_gpkg_message(output_path))
+        try:
+            shutil.copyfile(temp_path, output_path)
+            if not self._gpkg_is_readable(output_path):
+                raise OSError("Replacement GeoPackage is not readable: {0}".format(output_path))
+        except Exception:
+            if backup_path and os.path.isfile(backup_path):
+                try:
+                    if os.path.isfile(output_path):
+                        os.remove(output_path)
+                    shutil.copyfile(backup_path, output_path)
+                except OSError:
+                    raise RuntimeError(
+                        "Cannot write {0}. Restoration failed. Old results are in backup {1}.".format(
+                            output_path, backup_path
+                        )
+                    )
+            raise RuntimeError(self._locked_gpkg_message(output_path))
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+        if backup_path and os.path.isfile(backup_path):
+            try:
+                os.remove(backup_path)
+            except OSError:
+                pass
+        reloaded = QgsVectorLayer(output_path, layer_name, "ogr")
+        if not reloaded.isValid():
+            raise RuntimeError("Failed to load saved layer: {0}".format(output_path))
+        if placement is not None:
+            QgsProject.instance().addMapLayer(reloaded, False)
+            placement.addLayer(reloaded)
+            node = QgsProject.instance().layerTreeRoot().findLayer(reloaded.id())
+            if node is not None:
+                node.setItemVisibilityChecked(visible)
+        else:
+            self._add_layer_at_project_root(reloaded, visible=layer_visible)
+        return reloaded, output_path
+
     def _save_vector_to_gpkg(self, memory_layer, output_path, layer_name):
         """Write a memory vector layer to GeoPackage and return the file layer."""
         expected = memory_layer.featureCount()
-        if os.path.isfile(output_path):
-            try:
-                os.remove(output_path)
-            except OSError as exc:
-                self.log(
-                    f"Could not remove existing GeoPackage before save "
-                    f"({output_path}): {exc}. Trying alternate name.",
-                    Qgis.Warning,
-                )
-                import time
-                base, ext = os.path.splitext(output_path)
-                output_path = f"{base}_{int(time.time())}{ext}"
+        write_path = output_path
+        replacing = os.path.isfile(output_path)
+        if replacing:
+            import uuid
+
+            write_path = os.path.join(
+                os.path.dirname(output_path) or ".",
+                "csa_tmp_vectors_{0}_{1}.gpkg".format(os.getpid(), uuid.uuid4().hex),
+            )
+            if os.path.isfile(write_path):
+                try:
+                    os.remove(write_path)
+                except OSError:
+                    raise RuntimeError(self._locked_gpkg_message(write_path))
 
         processing.run(
             "native:savefeatures",
             {
                 "INPUT": memory_layer,
-                "OUTPUT": output_path,
+                "OUTPUT": write_path,
                 "LAYER_NAME": layer_name,
             },
         )
-        saved_layer = QgsVectorLayer(output_path, layer_name, "ogr")
+        saved_layer = QgsVectorLayer(write_path, layer_name, "ogr")
         if not saved_layer.isValid():
-            raise RuntimeError(f"Failed to load saved layer: {output_path}")
+            raise RuntimeError(f"Failed to load saved layer: {write_path}")
 
         actual = saved_layer.featureCount()
         if actual != expected:
@@ -1180,6 +1346,10 @@ class TAArcViewshedEngine:
                 f"{expected} feature(s) in memory but loaded {actual} from disk. "
                 "Some cascade geometries may be invalid — check the message log."
             )
+        if replacing:
+            self._release_vector_layer_handle(saved_layer)
+            saved_layer = None
+            return self._replace_gpkg_from_temp(write_path, output_path, layer_name)
         return saved_layer, output_path
 
     def _collapse_layer_tree_node(self, node):
@@ -1202,10 +1372,9 @@ class TAArcViewshedEngine:
         self._collapse_layer_tree_node(group)
 
     def _ensure_group(self, group_name):
-        root = QgsProject.instance().layerTreeRoot()
-        group = root.findGroup(group_name)
+        group = self.find_unique_group_by_name(group_name)
         if group is None:
-            group = root.insertGroup(0, group_name)
+            group = QgsProject.instance().layerTreeRoot().insertGroup(0, group_name)
             group.setExpanded(False)
         return group
 
@@ -1233,11 +1402,7 @@ class TAArcViewshedEngine:
 
     def _ensure_subgroup(self, parent_name, child_name):
         """Return a nested subgroup, creating parent/child groups if needed."""
-        root = QgsProject.instance().layerTreeRoot()
-        parent = root.findGroup(parent_name)
-        if parent is None:
-            parent = root.insertGroup(0, parent_name)
-            parent.setExpanded(False)
+        parent = self._ensure_group(parent_name)
         return self._insert_timestamp_subgroup(parent, child_name)
 
     def _prepare_timestamp_subgroups(self, parent_name, ts_keys):
@@ -1249,16 +1414,16 @@ class TAArcViewshedEngine:
             self._insert_timestamp_subgroup(parent, ts_key)
 
     def _clear_layer_tree_group(self, group_name):
-        """Remove a legend group and all layers inside it."""
-        root = QgsProject.instance().layerTreeRoot()
-        group = root.findGroup(group_name)
+        """Empty a legend group in place so a nested scenario group is reused, not moved."""
+        group = self.find_unique_group_by_name(group_name)
         if group is None:
             return
-        for node in group.findLayers():
+        for node in list(group.findLayers()):
             layer = node.layer()
             if layer:
                 QgsProject.instance().removeMapLayer(layer.id())
-        root.removeChildNode(group)
+        for child in list(group.children()):
+            group.removeChildNode(child)
 
     def _clear_legacy_cascade_groups(self):
         """Remove empty groups left by older Step 4 runs."""
@@ -1301,7 +1466,7 @@ class TAArcViewshedEngine:
 
     def _ensure_empty_combined_subgroups(self, group_name, ts_stats):
         """Legend placeholders for timestamps whose combined viewsheds are all empty."""
-        parent = QgsProject.instance().layerTreeRoot().findGroup(group_name)
+        parent = self.find_unique_group_by_name(group_name)
         if parent is None:
             return
         for ts_key, stats in ts_stats.items():
@@ -1318,7 +1483,7 @@ class TAArcViewshedEngine:
 
     def _hide_viewshed_group(self, group_name):
         """Hide and collapse viewshed output groups and timestamp subgroups."""
-        group = QgsProject.instance().layerTreeRoot().findGroup(group_name)
+        group = self.find_unique_group_by_name(group_name)
         if group is not None:
             self._collapse_layer_tree_group(group, recursive=True)
             group.setItemVisibilityChecked(False)
@@ -1333,24 +1498,266 @@ class TAArcViewshedEngine:
                 apply_viewshed_symbology(group_name, SYMBOL_MODE_MULTI)
             except ValueError:
                 pass
-            self._collapse_layer_tree_group(root.findGroup(group_name))
+            self._collapse_layer_tree_group(self.find_unique_group_by_name(group_name))
         if self.iface is not None:
             try:
                 self.iface.layerTreeView().repaint()
             except Exception:
                 pass
 
+    def _gdal_last_error(self):
+        from osgeo import gdal
+
+        try:
+            return str(gdal.GetLastErrorMsg() or "").strip()
+        except Exception:
+            return ""
+
+    def _crop_failure_message(self, window, site, path, detail):
+        gdal_text = self._gdal_last_error() or "(no GDAL error text)"
+        extra = (" " + detail) if detail else ""
+        return (
+            "Window {0} failed at site {1}: master viewshed {2} could not be cropped."
+            "{3} GDAL: {4}. Check the master file, or tick Force rebuild all master "
+            "viewsheds in Step 2 and run again.".format(
+                window or "unknown",
+                site or "unknown",
+                path or "(missing master file)",
+                extra,
+                gdal_text,
+            )
+        )
+
+    def _expected_dsm_crs_authid(self):
+        if hasattr(self, "dem_layer") and self.dem_layer is not None:
+            try:
+                authid = self.dem_layer.crs().authid()
+                if authid:
+                    return authid
+            except Exception:
+                pass
+        return "EPSG:2326"
+
+    def _master_raster_extent(self, dataset):
+        geotransform = dataset.GetGeoTransform()
+        cols = dataset.RasterXSize
+        rows = dataset.RasterYSize
+        x0 = geotransform[0]
+        y0 = geotransform[3]
+        x1 = geotransform[0] + cols * geotransform[1] + rows * geotransform[2]
+        y1 = geotransform[3] + cols * geotransform[4] + rows * geotransform[5]
+        return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+    def _check_master_for_crop(self, path, geom, window, site):
+        """Validate a required master TIFF before cropping. Adopted files get the same checks."""
+        from osgeo import gdal, osr
+
+        if not path or not os.path.isfile(path):
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window, site, path, " Master file is missing."
+                )
+            )
+        try:
+            size = os.path.getsize(path)
+        except OSError as exc:
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window, site, path, " Master file size could not be read: {0}.".format(exc)
+                )
+            )
+        if size <= 0:
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window, site, path, " Master file size is 0."
+                )
+            )
+
+        dataset = gdal.Open(path, gdal.GA_ReadOnly)
+        if dataset is None:
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window, site, path, " Master file could not be opened with GDAL."
+                )
+            )
+        try:
+            expected = self._expected_dsm_crs_authid()
+            projection = dataset.GetProjection() or ""
+            master_srs = osr.SpatialReference()
+            if projection:
+                master_srs.ImportFromWkt(projection)
+            master_auth = ""
+            try:
+                master_srs.AutoIdentifyEPSG()
+                master_auth = master_srs.GetAuthorityCode(None) or ""
+            except Exception:
+                master_auth = ""
+            expected_code = expected.split(":")[-1] if expected else "2326"
+            if master_auth != expected_code:
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window,
+                        site,
+                        path,
+                        " Master CRS {0} does not match DSM CRS {1}.".format(
+                            ("EPSG:" + master_auth) if master_auth else (projection or "(none)"),
+                            expected,
+                        ),
+                    )
+                )
+
+            if geom is None or geom.isEmpty():
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window, site, path, " Arc geometry is empty."
+                    )
+                )
+            bbox = geom.boundingBox()
+            minx, miny, maxx, maxy = self._master_raster_extent(dataset)
+            eps = 1e-6
+            if (
+                bbox.xMinimum() < minx - eps
+                or bbox.yMinimum() < miny - eps
+                or bbox.xMaximum() > maxx + eps
+                or bbox.yMaximum() > maxy + eps
+            ):
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window,
+                        site,
+                        path,
+                        " Master extent does not cover the arc being cropped.",
+                    )
+                )
+        finally:
+            dataset = None
+
+    def _write_cutline_mask(self, feat, crs_authid, mask_vsi_path, window, site, path):
+        """Write a valid non-empty cutline mask. MultiPolygon pockets are stored as MultiPolygon."""
+        from osgeo import gdal, ogr, osr
+
+        geom = feat.geometry()
+        geom = _repair_geometry(geom)
+        if geom is None or geom.isEmpty():
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window, site, path, " Cutline mask geometry is empty."
+                )
+            )
+        if hasattr(geom, "isGeosValid") and not geom.isGeosValid():
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window, site, path, " Cutline mask geometry is invalid."
+                )
+            )
+
+        srs = osr.SpatialReference()
+        srs.SetFromUserInput(crs_authid)
+        driver = ogr.GetDriverByName("GPKG")
+        ds_mask = driver.CreateDataSource(mask_vsi_path)
+        if ds_mask is None:
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window, site, path, " Could not create in-memory cutline mask."
+                )
+            )
+        try:
+            # Cascade pockets may be MultiPolygon while a Polygon mask layer would drop them.
+            layer_mask = ds_mask.CreateLayer("mask", srs, ogr.wkbMultiPolygon)
+            if layer_mask is None:
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window, site, path, " Could not create cutline mask layer."
+                    )
+                )
+            ogr_geom = ogr.CreateGeometryFromWkt(geom.asWkt())
+            if ogr_geom is None or ogr_geom.IsEmpty():
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window, site, path, " Cutline mask geometry could not be written."
+                    )
+                )
+            if hasattr(ogr_geom, "IsValid") and not ogr_geom.IsValid():
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window, site, path, " Cutline mask geometry is invalid."
+                    )
+                )
+            ogr_geom = ogr.ForceToMultiPolygon(ogr_geom)
+            if ogr_geom is None or ogr_geom.IsEmpty():
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window, site, path, " Cutline mask MultiPolygon conversion produced an empty geometry."
+                    )
+                )
+            feature = ogr.Feature(layer_mask.GetLayerDefn())
+            feature.SetGeometry(ogr_geom)
+            created = layer_mask.CreateFeature(feature)
+            feature = None
+            if created != 0:
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window, site, path, " Cutline mask feature was not written."
+                    )
+                )
+            layer_mask.ResetReading()
+            written = layer_mask.GetFeatureCount()
+            if written < 1:
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window, site, path, " Cutline mask dataset is empty after write."
+                    )
+                )
+            check = layer_mask.GetNextFeature()
+            if check is None or check.GetGeometryRef() is None or check.GetGeometryRef().IsEmpty():
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window, site, path, " Cutline mask feature geometry is empty."
+                    )
+                )
+            check = None
+            layer_mask = None
+        finally:
+            ds_mask = None
+        return mask_vsi_path
+
     def _compute_clipped_viewshed_binary(
-        self, feat, mode, feature_key, towers, display_towers, work_dir
+        self,
+        feat,
+        mode,
+        feature_key,
+        towers,
+        display_towers,
+        work_dir,
+        window_label="",
+        site_label="",
     ):
         """Build a clipped binary viewshed array for one polygon feature using in-memory GDAL and caching."""
-        raster_paths = [
-            self.master_viewshed_paths[t]
-            for t in towers
-            if t in self.master_viewshed_paths
-        ]
+        del mode, work_dir
+        window = window_label or _timestamp_subgroup_key(
+            self._timestamp_from_polygon_feature(feat)
+        )
+        site = site_label or (
+            display_towers[0] if display_towers else (towers[0] if towers else "")
+        )
+        missing = [t for t in towers if t not in self.master_viewshed_paths]
+        if missing:
+            missing_site = missing[0]
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window,
+                    missing_site,
+                    self.master_viewshed_paths.get(missing_site, ""),
+                    " Master viewshed is missing.",
+                )
+            )
+        raster_paths = [self.master_viewshed_paths[t] for t in towers]
         if not raster_paths:
-            return None
+            raise RuntimeError(
+                self._crop_failure_message(
+                    window, site, "", " No master viewshed was available to crop."
+                )
+            )
 
         layer_name, file_stem = _viewshed_layer_names(display_towers, feature_key)
 
@@ -1370,7 +1777,7 @@ class TAArcViewshedEngine:
             }
 
         # --- In-Memory NumPy Processing (#1: Eliminates disk I/O bottlenecks) ---
-        from osgeo import gdal, ogr, osr
+        from osgeo import gdal
         import uuid
 
         bbox = feat.geometry().boundingBox()
@@ -1380,39 +1787,36 @@ class TAArcViewshedEngine:
 
         # Dynamically inject the correct CRS from the DEM layer
         crs_authid = self.dem_layer.crs().authid() if hasattr(self, 'dem_layer') and self.dem_layer else "EPSG:2326"
+
+        for tower, path in zip(towers, raster_paths):
+            self._check_master_for_crop(path, feat.geometry(), window, tower)
         
         # Write mask geometry to an in-memory GeoPackage for GDAL Warp cutline
         mask_vsi_path = f"/vsimem/mask_{uuid.uuid4().hex}.gpkg"
-        
-        srs = osr.SpatialReference()
-        srs.SetFromUserInput(crs_authid)
-        
-        driver = ogr.GetDriverByName("GPKG")
-        ds_mask = driver.CreateDataSource(mask_vsi_path)
-        layer_mask = ds_mask.CreateLayer("mask", srs, ogr.wkbPolygon)
-        
-        geom = ogr.CreateGeometryFromWkt(feat.geometry().asWkt())
-        feature = ogr.Feature(layer_mask.GetLayerDefn())
-        feature.SetGeometry(geom)
-        layer_mask.CreateFeature(feature)
-        
-        feature = None
-        layer_mask = None
-        ds_mask = None
 
         binary_layers = []
         meta = None
 
         try:
-            for path in raster_paths:
+            self._write_cutline_mask(
+                feat, crs_authid, mask_vsi_path, window, site, raster_paths[0]
+            )
+
+            for tower, path in zip(towers, raster_paths):
                 # Open the source dataset to read its exact NoData value
                 src_ds = gdal.Open(path)
-                if src_ds:
-                    src_band = src_ds.GetRasterBand(1)
-                    actual_nodata = src_band.GetNoDataValue()
-                    src_ds = None
-                else:
-                    actual_nodata = -9999
+                if src_ds is None:
+                    raise RuntimeError(
+                        self._crop_failure_message(
+                            window,
+                            tower,
+                            path,
+                            " Master file could not be opened with GDAL.",
+                        )
+                    )
+                src_band = src_ds.GetRasterBand(1)
+                actual_nodata = src_band.GetNoDataValue()
+                src_ds = None
                 
                 warp_kwargs = {
                     'format': 'MEM',
@@ -1431,7 +1835,14 @@ class TAArcViewshedEngine:
                 ds = gdal.Warp('', path, **warp_kwargs)
                 
                 if not ds:
-                    raise RuntimeError(f"In-memory warp failed for {path} using cutline {mask_vsi_path}")
+                    raise RuntimeError(
+                        self._crop_failure_message(
+                            window,
+                            tower,
+                            path,
+                            " In-memory warp failed using cutline {0}.".format(mask_vsi_path),
+                        )
+                    )
                     
                 band = ds.GetRasterBand(1)
                 arr = band.ReadAsArray()
@@ -1447,7 +1858,11 @@ class TAArcViewshedEngine:
                 ds = None
 
             if not binary_layers:
-                return None
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        window, site, raster_paths[0], " Crop produced no raster data."
+                    )
+                )
 
             # Multiply all tower visibility grids together
             combined = binary_layers[0].copy()
@@ -1560,7 +1975,7 @@ class TAArcViewshedEngine:
             )
         return created_count
 
-    def _run_viewshed_analysis_pass(
+    def _compute_viewshed_pass_records(
         self,
         polygon_layer,
         group_name,
@@ -1570,18 +1985,12 @@ class TAArcViewshedEngine:
         progress_callback=None,
         cancel_fn=None,
     ):
-        """
-        Multiply master viewsheds per polygon feature and clip to its geometry.
-
-        mode='ta' uses original TA polygons (single tower per feature).
-        mode='cascade' uses TA polygon overlapped pockets.
-        """
+        """Clip every polygon in memory. Does not write legend groups."""
         self._pocket_cache = {}  # Clear geometry cache per pass
-        
+
         features = list(polygon_layer.getFeatures())
         total = len(features) or 1
         skip_empty_combined = mode == "cascade"
-        merge_timestamp_ranges = False
         ts_combined_stats = defaultdict(lambda: {"visible": 0, "empty": 0})
         work_dir = os.path.join(output_dir, work_subdir)
         os.makedirs(work_dir, exist_ok=True)
@@ -1609,61 +2018,104 @@ class TAArcViewshedEngine:
 
             feature_key = self._feature_key(feat, mode, idx)
             ts_key = _timestamp_subgroup_key(self._timestamp_from_polygon_feature(feat))
+            site_label = display_towers[0] if display_towers else towers[0]
 
             missing = [t for t in towers if t not in self.master_viewshed_paths]
-            for tower in missing:
-                self.log(
-                    f"{group_name} feature {feature_key}: "
-                    f"missing master viewshed for {tower}",
-                    Qgis.Warning,
+            if missing:
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        ts_key,
+                        missing[0],
+                        "",
+                        " Master viewshed is missing.",
+                    )
                 )
-            if missing and not any(t in self.master_viewshed_paths for t in towers):
+
+            computed = self._compute_clipped_viewshed_binary(
+                feat,
+                mode,
+                feature_key,
+                towers,
+                display_towers,
+                work_dir,
+                window_label=ts_key,
+                site_label=site_label,
+            )
+            if computed is None:
+                raise RuntimeError(
+                    self._crop_failure_message(
+                        ts_key,
+                        site_label,
+                        self.master_viewshed_paths.get(towers[0], ""),
+                        " Viewshed crop returned no result.",
+                    )
+                )
+
+            if skip_empty_combined and not computed["binary"].any():
+                ts_combined_stats[ts_key]["empty"] += 1
+                self.log(
+                    f"{computed['layer_name']}: no visible cells in combined viewshed; "
+                    f"skipped ({group_name}/{ts_key})."
+                )
                 continue
 
-            try:
-                computed = self._compute_clipped_viewshed_binary(
-                    feat, mode, feature_key, towers, display_towers, work_dir
-                )
-                if computed is None:
-                    continue
+            pending_records.append(
+                {
+                    "ts_key": ts_key,
+                    "layer_name": computed["layer_name"],
+                    "file_stem": computed["file_stem"],
+                    "binary": computed["binary"],
+                    "meta": computed["meta"],
+                    "digest": computed["digest"],
+                }
+            )
 
-                if skip_empty_combined and not computed["binary"].any():
-                    ts_combined_stats[ts_key]["empty"] += 1
-                    self.log(
-                        f"{computed['layer_name']}: no visible cells in combined viewshed; "
-                        f"skipped ({group_name}/{ts_key})."
-                    )
-                    continue
+        if progress_callback:
+            progress_callback(100)
+        return {
+            "pending_records": pending_records,
+            "ordered_ts_keys": ordered_ts_keys,
+            "ts_combined_stats": ts_combined_stats,
+            "skip_empty_combined": skip_empty_combined,
+        }
 
-                pending_records.append(
-                    {
-                        "ts_key": ts_key,
-                        "layer_name": computed["layer_name"],
-                        "file_stem": computed["file_stem"],
-                        "binary": computed["binary"],
-                        "meta": computed["meta"],
-                        "digest": computed["digest"],
-                    }
-                )
-            except Exception as exc:
-                self.log(
-                    f"{group_name} feature {feature_key} failed: {exc}",
-                    Qgis.Warning,
-                )
-                self.log(traceback.format_exc(), Qgis.Warning)
+    def _run_viewshed_analysis_pass(
+        self,
+        polygon_layer,
+        group_name,
+        output_dir,
+        mode,
+        work_subdir,
+        progress_callback=None,
+        cancel_fn=None,
+    ):
+        """
+        Multiply master viewsheds per polygon feature and clip to its geometry.
 
+        mode='ta' uses original TA polygons (single tower per feature).
+        mode='cascade' uses TA polygon overlapped pockets.
+        """
+        records = self._compute_viewshed_pass_records(
+            polygon_layer,
+            group_name,
+            output_dir,
+            mode,
+            work_subdir,
+            progress_callback=progress_callback,
+            cancel_fn=cancel_fn,
+        )
         created_count = self._finalize_viewshed_pass_results(
             group_name,
             output_dir,
-            pending_records,
-            ordered_ts_keys,
-            merge_timestamp_ranges,
-            skip_empty_combined,
-            ts_combined_stats,
+            records["pending_records"],
+            records["ordered_ts_keys"],
+            False,
+            records["skip_empty_combined"],
+            records["ts_combined_stats"],
         )
 
-        if skip_empty_combined:
-            self._ensure_empty_combined_subgroups(group_name, ts_combined_stats)
+        if records["skip_empty_combined"]:
+            self._ensure_empty_combined_subgroups(group_name, records["ts_combined_stats"])
 
         if progress_callback:
             progress_callback(100)
@@ -1939,7 +2391,9 @@ class TAArcViewshedEngine:
         }
 
     # ----------------------------------------------------------- Step 1
-    def extract_unique_sites(self, ping_layer, dem_layer=None, progress_callback=None, suffix=""):
+    def extract_unique_sites(
+        self, ping_layer, dem_layer=None, progress_callback=None, suffix="", persist=True
+    ):
         """
         Parse ping layer, transform tower coordinates to EPSG:2326, and
         aggregate global Min_Radius / Max_Radius / observer AGL per unique Cell_Site.
@@ -2020,9 +2474,6 @@ class TAArcViewshedEngine:
             raise ValueError("No valid ping features found for unique site extraction.")
 
         layer_name = f"{LAYER_UNIQUE_SITES}{suffix}"
-        existing = self.find_layer_by_name(layer_name)
-        if existing:
-            QgsProject.instance().removeMapLayer(existing.id())
 
         layer = QgsVectorLayer(
             f"Point?crs={CRS_HK1980.authid()}", layer_name, "memory"
@@ -2056,9 +2507,18 @@ class TAArcViewshedEngine:
         provider.addFeatures(features)
         layer.updateExtents()
 
+        if not persist:
+            if progress_callback:
+                progress_callback(100)
+            self.log(
+                f"Unique sites preview: {len(features)} towers; no project layer written."
+            )
+            return layer
+
         output_path = self._unique_sites_output_path(suffix)
         saved_layer, output_path = self._save_vector_to_gpkg(layer, output_path, layer_name)
-        self._add_vector_to_project(saved_layer)
+        if self.find_layer_by_name(layer_name) is None:
+            self._add_vector_to_project(saved_layer)
         self.log(f"Saved unique sites to: {output_path}")
 
         if progress_callback:
@@ -2173,8 +2633,9 @@ class TAArcViewshedEngine:
 
         search_dirs = []
         try:
-            shared_dir = self._master_viewshed_output_dir()
-            search_dirs.append(shared_dir)
+            shared_dir = self._master_viewshed_output_dir(create=False)
+            if shared_dir and os.path.isdir(shared_dir):
+                search_dirs.append(shared_dir)
         except RuntimeError:
             shared_dir = ""
 
@@ -2270,7 +2731,7 @@ class TAArcViewshedEngine:
         new = []
 
         try:
-            output_dir = self._master_viewshed_output_dir()
+            output_dir = self._master_viewshed_output_dir(create=False)
         except RuntimeError:
             output_dir = ""
 
@@ -2857,7 +3318,8 @@ class TAArcViewshedEngine:
         from .csv_prep_engine import _format_timestamp_for_legend
 
         window_size = int(rolling_window["window_size"])
-        step_size = max(1, int(rolling_window["step_size"]))
+        # Step Size control removed: rolling window always steps 1 bin, equal to Time Bin Size, so quick/full windows align.
+        step_size = 1
         bin_minutes = int(rolling_window.get("bin_minutes") or 0)
         if bin_minutes <= 0:
             bin_minutes = _time_bin_minutes_from_layer(ping_layer)
@@ -2927,7 +3389,7 @@ class TAArcViewshedEngine:
 
         self.log(
             f"Rolling window ({window_size} bin(s) x {bin_minutes} min, "
-            f"step {step_size} bin(s)) generated {len(rolled_arcs)} "
+            f"step 1 bin) generated {len(rolled_arcs)} "
             f"dissolved arc(s) from {len(arcs)} base arc(s)."
         )
         return rolled_arcs
@@ -2942,6 +3404,7 @@ class TAArcViewshedEngine:
         Rule 3 — When multiple overlap pockets intersect: add mutual-core pockets;
                  lone non-overlapping arc areas are discarded so overlap data is kept.
         """
+        self.assert_unique_scenario_outputs(suffix=suffix)
         field_map = self._resolve_field_map(ping_layer)
         site_lookup = self._site_lookup(sites_layer)
         ping_count = ping_layer.featureCount()
@@ -3051,22 +3514,28 @@ class TAArcViewshedEngine:
         ta_layer_name = f"{LAYER_TA_POLYGONS}{suffix}"
         cascade_layer_name = f"{LAYER_CASCADE}{suffix}"
 
-        for name in (ta_layer_name, cascade_layer_name, LAYER_TA_POLYGONS, LAYER_CASCADE, LEGACY_LAYER_CASCADE, "Cascade_Polygons"):
-            existing = self.find_layer_by_name(name)
-            if existing:
-                QgsProject.instance().removeMapLayer(existing.id())
-
         original_layer = self._build_original_ta_polygons_layer(arcs, ta_layer_name)
         original_path = self._ta_polygons_output_path(suffix)
+        ta_existed = os.path.isfile(original_path)
         saved_original, original_path = self._save_vector_to_gpkg(
             original_layer, original_path, ta_layer_name
         )
-        self._add_layer_at_project_root(saved_original, visible=False)
+        if not ta_existed:
+            self._add_layer_at_project_root(saved_original, visible=False)
         self.log(f"Saved original TA polygons to: {original_path}")
 
         output_path = self._cascade_polygons_output_path(suffix)
-        written, skipped, output_path = _write_cascade_pockets_to_gpkg(
-            pockets, output_path, cascade_layer_name
+        cascade_existed = os.path.isfile(output_path)
+        write_path = output_path
+        if cascade_existed:
+            import uuid
+
+            write_path = os.path.join(
+                os.path.dirname(output_path) or ".",
+                "csa_tmp_cascade_{0}_{1}.gpkg".format(os.getpid(), uuid.uuid4().hex),
+            )
+        written, skipped, write_path = _write_cascade_pockets_to_gpkg(
+            pockets, write_path, cascade_layer_name
         )
         if skipped:
             self.log(
@@ -3075,9 +3544,15 @@ class TAArcViewshedEngine:
                 Qgis.Warning,
             )
 
-        saved_layer = QgsVectorLayer(output_path, cascade_layer_name, "ogr")
-        if not saved_layer.isValid():
-            raise RuntimeError(f"Failed to load saved cascade layer: {output_path}")
+        if cascade_existed:
+            saved_layer, output_path = self._replace_gpkg_from_temp(
+                write_path, output_path, cascade_layer_name, layer_visible=False
+            )
+        else:
+            saved_layer = QgsVectorLayer(output_path, cascade_layer_name, "ogr")
+            if not saved_layer.isValid():
+                raise RuntimeError(f"Failed to load saved cascade layer: {output_path}")
+            self._add_layer_at_project_root(saved_layer, visible=False)
 
         loaded_count = saved_layer.featureCount()
         if loaded_count != written:
@@ -3086,8 +3561,14 @@ class TAArcViewshedEngine:
                 f"loaded {loaded_count} from {output_path}."
             )
 
-        self._add_layer_at_project_root(saved_layer, visible=False)
         self.log(f"Saved cascade polygons to: {output_path}")
+
+        for name in (LAYER_TA_POLYGONS, LAYER_CASCADE, LEGACY_LAYER_CASCADE, "Cascade_Polygons"):
+            if name in (ta_layer_name, cascade_layer_name):
+                continue
+            existing = self.find_layer_by_name(name)
+            if existing:
+                QgsProject.instance().removeMapLayer(existing.id())
 
         if progress_callback:
             progress_callback(100)
@@ -3401,7 +3882,8 @@ class TAArcViewshedEngine:
         2. Clip/combine master viewsheds to each overlapped cascade pocket →
            group ``Combined Viewshed`` (timestamp subgroups).
         """
-        del dem_layer  # retained for API compatibility with the dialog
+        self.dem_layer = dem_layer
+        self.assert_unique_scenario_outputs(suffix=suffix)
 
         self.resolve_master_viewshed_paths(suffix=suffix)
         if not self.master_viewshed_paths:
@@ -3417,14 +3899,6 @@ class TAArcViewshedEngine:
         ta_group_name = f"{GROUP_VIEWSHED_WITH_TA}{suffix}"
         combined_group_name = f"{GROUP_COMBINED_VIEWSHED}{suffix}"
 
-        for group_name in (
-            ta_group_name,
-            combined_group_name,
-            GROUP_TIMESTAMPED_VIEWSHEDS,
-        ):
-            self._clear_layer_tree_group(group_name)
-        self._clear_legacy_cascade_groups()
-
         self.log(
             f"Viewshed analysis: writing TA outputs to {self.viewshed_with_ta_output_dir} "
             f"and combined outputs to {self.combined_viewshed_output_dir}"
@@ -3437,7 +3911,7 @@ class TAArcViewshedEngine:
 
             return _emit
 
-        ta_count = self._run_viewshed_analysis_pass(
+        ta_records = self._compute_viewshed_pass_records(
             ta_polygons_layer,
             ta_group_name,
             self.viewshed_with_ta_output_dir,
@@ -3449,7 +3923,7 @@ class TAArcViewshedEngine:
         if cancel_fn and cancel_fn():
             return False
 
-        combined_count = self._run_viewshed_analysis_pass(
+        combined_records = self._compute_viewshed_pass_records(
             cascade_layer,
             combined_group_name,
             self.combined_viewshed_output_dir,
@@ -3458,6 +3932,39 @@ class TAArcViewshedEngine:
             progress_callback=_scaled_progress(50, 50),
             cancel_fn=cancel_fn,
         )
+        if cancel_fn and cancel_fn():
+            return False
+
+        for group_name in (
+            ta_group_name,
+            combined_group_name,
+            GROUP_TIMESTAMPED_VIEWSHEDS,
+        ):
+            self._clear_layer_tree_group(group_name)
+        self._clear_legacy_cascade_groups()
+
+        ta_count = self._finalize_viewshed_pass_results(
+            ta_group_name,
+            self.viewshed_with_ta_output_dir,
+            ta_records["pending_records"],
+            ta_records["ordered_ts_keys"],
+            False,
+            False,
+            ta_records["ts_combined_stats"],
+        )
+        combined_count = self._finalize_viewshed_pass_results(
+            combined_group_name,
+            self.combined_viewshed_output_dir,
+            combined_records["pending_records"],
+            combined_records["ordered_ts_keys"],
+            False,
+            True,
+            combined_records["ts_combined_stats"],
+        )
+        if combined_count is not None:
+            self._ensure_empty_combined_subgroups(
+                combined_group_name, combined_records["ts_combined_stats"]
+            )
 
         if progress_callback:
             progress_callback(100)

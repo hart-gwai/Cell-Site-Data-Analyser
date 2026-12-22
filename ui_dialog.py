@@ -30,7 +30,28 @@ from .logic_engine import (
     LOG_TAG,
 )
 from .csv_prep_dialog import CsvPrepDialog
-from .csv_prep_engine import PREPARED_LAYER_NAME
+from .csv_prep_engine import PREPARED_LAYER_NAME, is_prepared_ping_layer, resolve_step1_dsm
+from .quick_time_window import (
+    BINNING_OFF_LINE,
+    EMPTY_SELECTION_MESSAGE,
+    MISSING_ACTUAL_TIMES_LINE,
+    NOT_PREPARED_MESSAGE,
+    QUICK_HELP_TEXT,
+    SELECTION_APPLIES_LINE,
+    UNSUPPORTED_BIN_MESSAGE,
+    TimelineWidget,
+    bin_unit_minutes,
+    build_subset_layer,
+    build_timeline_model,
+    inspect_selected_features,
+    is_full_range,
+    middle_label,
+    quick_button_handles,
+    selected_feature_ids,
+    selection_clock_range,
+    unique_sites_in_ids,
+    unsupported_time_bin_minutes,
+)
 
 STEP_PREPARE = "Prepare Cell Site Data"
 
@@ -123,6 +144,38 @@ class TAArcViewshedDialog(QDialog):
         step1_layout.addWidget(self.btn_step1)
         layout.addWidget(step1_group)
 
+        # --- Quick Time Window (frontline) ---
+        self.quick_group = QGroupBox("Quick Time Window (frontline)")
+        quick_layout = QVBoxLayout(self.quick_group)
+        quick_layout.addWidget(QLabel(QUICK_HELP_TEXT))
+        self.timeline = TimelineWidget()
+        self.timeline.selectionChanged.connect(self._refresh_quick_summary)
+        quick_layout.addWidget(self.timeline)
+
+        quick_btn_row = QHBoxLayout()
+        self.quick_buttons = {}
+        for label in (
+            "Last ping",
+            "Last 10 min",
+            "Last 30 min",
+            "Last 60 min",
+            "Full analysis",
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, name=label: self._apply_quick_button(name))
+            quick_btn_row.addWidget(button)
+            self.quick_buttons[label] = button
+        quick_layout.addLayout(quick_btn_row)
+
+        self.lbl_quick_summary = QLabel("Select Prepared_Ping_Layer to choose a time window.")
+        self.lbl_quick_summary.setWordWrap(True)
+        quick_layout.addWidget(self.lbl_quick_summary)
+        layout.addWidget(self.quick_group)
+
+        self.combo_pings.layerChanged.connect(self._on_ping_layer_changed)
+        self._quick_model = None
+        self._quick_force_full = False
+
         # --- Step 2: Master Viewsheds ---
         step2_group = QGroupBox("Step 2 — Master Viewsheds")
         step2_layout = QVBoxLayout(step2_group)
@@ -175,12 +228,11 @@ class TAArcViewshedDialog(QDialog):
         self.spin_window_size.setValue(3)
         self.spin_window_size.setSuffix(" bin(s)")
         rolling_form.addRow("Window Size:", self.spin_window_size)
-        self.spin_step_size = QDoubleSpinBox()
-        self.spin_step_size.setDecimals(0)
-        self.spin_step_size.setRange(1, 100)
-        self.spin_step_size.setValue(1)
-        self.spin_step_size.setSuffix(" bin(s) forward")
-        rolling_form.addRow("Step Size:", self.spin_step_size)
+        # Step Size control removed: rolling window always steps 1 bin, equal to Time Bin Size, so quick/full windows align.
+        self.lbl_rolling_step = QLabel("Rolling always steps 1 bin, equal to Time Bin Size.")
+        self.lbl_rolling_step.setWordWrap(True)
+        rolling_form.addRow("", self.lbl_rolling_step)
+        self.spin_window_size.valueChanged.connect(self._refresh_quick_summary)
         step3_layout.addWidget(self.rolling_options)
         self.rolling_options.setVisible(False)
 
@@ -195,6 +247,9 @@ class TAArcViewshedDialog(QDialog):
         layout.addWidget(step3_group)
 
         layout.addStretch()
+        self.check_rolling_window.toggled.connect(self._refresh_quick_summary)
+        self.check_force_rebuild.toggled.connect(self._refresh_quick_summary)
+        self._on_ping_layer_changed()
 
     def _log(self, message, level=Qgis.Info):
         QgsMessageLog.logMessage(message, LOG_TAG, level)
@@ -216,6 +271,9 @@ class TAArcViewshedDialog(QDialog):
         self.check_force_rebuild.setEnabled(not busy)
         self.check_rolling_window.setEnabled(not busy)
         self.check_auto_update_masters.setEnabled(not busy)
+        self.timeline.set_interactive(not busy and not self._quick_force_full)
+        for button in self.quick_buttons.values():
+            button.setEnabled(not busy and not self._quick_force_full)
         self.btn_cancel.setEnabled(busy and cancellable)
 
     def _validate_dem(self):
@@ -429,14 +487,197 @@ class TAArcViewshedDialog(QDialog):
                 self.dem_layer_combo.setLayer(dialog.dem_layer_combo.currentLayer())
             if dialog.dsm_layer_combo.currentLayer() is not None:
                 self.dsm_layer_combo.setLayer(dialog.dsm_layer_combo.currentLayer())
+            prepared = getattr(dialog, "prepared_layer", None)
+            if prepared is not None:
+                self.combo_pings.setLayer(prepared)
+                self._on_ping_layer_changed(prepared)
 
-    def _extract_sites(self, ping_layer, dem_layer, suffix):
+    def _on_ping_layer_changed(self, layer=None):
+        if layer is None:
+            layer = self.combo_pings.currentLayer()
+        self._rebuild_quick_timeline(layer)
+        self._refresh_rolling_step_label(layer)
+        self._refresh_quick_summary()
+
+    def _rebuild_quick_timeline(self, layer):
+        self._quick_force_full = False
+        unsupported = unsupported_time_bin_minutes(layer) if layer is not None else None
+        if layer is None or not is_prepared_ping_layer(layer):
+            self._quick_model = None
+            self.timeline.set_model(None)
+            self.timeline.set_interactive(False)
+            for button in self.quick_buttons.values():
+                button.setEnabled(False)
+            return
+        if unsupported is not None:
+            self._quick_force_full = True
+            self._quick_model = None
+            self.timeline.set_model(None)
+            self.timeline.set_interactive(False)
+            for button in self.quick_buttons.values():
+                button.setEnabled(False)
+            return
+        model = build_timeline_model(layer)
+        self._quick_model = model if model.get("ok") else None
+        left, right = quick_button_handles(model if model.get("ok") else {}, "Full analysis")
+        self.timeline.set_model(model if model.get("ok") else None, left, right)
+        enabled = bool(self._quick_model)
+        self.timeline.set_interactive(enabled)
+        for button in self.quick_buttons.values():
+            button.setEnabled(enabled)
+
+    def _apply_quick_button(self, name):
+        if not self._quick_model:
+            return
+        left, right = quick_button_handles(self._quick_model, name)
+        self.timeline.set_handles(left, right)
+
+    def _refresh_rolling_step_label(self, layer=None):
+        if layer is None:
+            layer = self.combo_pings.currentLayer()
+        unit, binning_off = bin_unit_minutes(layer) if layer is not None else (1, True)
+        if binning_off:
+            self.lbl_rolling_step.setText(
+                "Rolling always steps 1 bin (1 min), equal to Time Bin Size."
+            )
+        else:
+            self.lbl_rolling_step.setText(
+                "Rolling always steps 1 bin ({0} min), equal to Time Bin Size.".format(unit)
+            )
+
+    def _current_selection(self, ping_layer):
+        """Return analysis layer, selected ids, and whether the selection is full range."""
+        unsupported = unsupported_time_bin_minutes(ping_layer)
+        if unsupported is not None or not is_prepared_ping_layer(ping_layer):
+            return ping_layer, None, True, 0
+        model = self._quick_model or build_timeline_model(ping_layer)
+        if not model.get("ok"):
+            return ping_layer, None, True, int(model.get("unparseable") or 0)
+        left, right = self.timeline.handles()
+        full = is_full_range(model, left, right)
+        ids = selected_feature_ids(model, left, right)
+        unparseable = int(model.get("unparseable") or 0)
+        if not ids:
+            raise ValueError(EMPTY_SELECTION_MESSAGE)
+        if full:
+            return ping_layer, ids, True, unparseable
+        subset = build_subset_layer(ping_layer, ids, ping_layer.name())
+        return subset, ids, False, unparseable
+
+    def _refresh_quick_summary(self):
+        ping_layer = self.combo_pings.currentLayer()
+        if ping_layer is None:
+            self.lbl_quick_summary.setText("Select Prepared_Ping_Layer to choose a time window.")
+            return
+        if not is_prepared_ping_layer(ping_layer):
+            self.lbl_quick_summary.setText(NOT_PREPARED_MESSAGE)
+            return
+        unsupported = unsupported_time_bin_minutes(ping_layer)
+        if unsupported is not None:
+            self.lbl_quick_summary.setText(
+                UNSUPPORTED_BIN_MESSAGE.format(unsupported)
+                + " Full-range Step 2 and Step 3 still use every ping."
+            )
+            return
+        model = self._quick_model or build_timeline_model(ping_layer)
+        if not model.get("ok"):
+            self.lbl_quick_summary.setText(model.get("reason") or "Timeline is not available.")
+            return
+
+        left, right = self.timeline.handles()
+        ids = selected_feature_ids(model, left, right)
+        lines = [
+            "Selected range: {0}".format(selection_clock_range(model, left, right)),
+            middle_label(model, left, right),
+            "Ping count: {0}".format(len(ids)),
+            "Unique site count: {0}".format(len(unique_sites_in_ids(ping_layer, ids))),
+        ]
+        if model.get("binning_off"):
+            lines.append(BINNING_OFF_LINE)
+        if not model.get("has_actual"):
+            lines.append(MISSING_ACTUAL_TIMES_LINE)
+        if model.get("unparseable"):
+            if is_full_range(model, left, right):
+                lines.append(
+                    "{0} ping(s) have unparseable timestamps and stay in a full-range run.".format(
+                        model["unparseable"]
+                    )
+                )
+            else:
+                lines.append(
+                    "{0} ping(s) with unparseable timestamps are excluded from this selection.".format(
+                        model["unparseable"]
+                    )
+                )
+        anomalies = inspect_selected_features(ping_layer, ids)
+        if anomalies["missing_site"]:
+            lines.append("{0} selected ping(s) have no Cell_Site.".format(anomalies["missing_site"]))
+        if anomalies["invalid_geometry"]:
+            lines.append(
+                "{0} selected ping(s) have invalid geometry.".format(anomalies["invalid_geometry"])
+            )
+        if anomalies["rejected_fields"]:
+            lines.append(
+                "{0} selected ping(s) have unreadable radius or observer_height.".format(
+                    anomalies["rejected_fields"]
+                )
+            )
+        if not ids:
+            lines.append(EMPTY_SELECTION_MESSAGE)
+
+        dsm_name = ""
+        try:
+            dsm_layer = resolve_step1_dsm(ping_layer)
+            dsm_name = dsm_layer.name() if dsm_layer is not None else ""
+        except Exception:
+            dsm_layer = self.dsm_layer_combo.currentLayer()
+            dsm_name = dsm_layer.name() if dsm_layer is not None else "(DSM not selected)"
+        lines.append("DSM: {0}".format(dsm_name or "(DSM not selected)"))
+
+        if self.check_rolling_window.isChecked():
+            lines.append(
+                "Rolling window: on, Window Size {0} bin(s), step 1 bin.".format(
+                    int(self.spin_window_size.value())
+                )
+            )
+        else:
+            lines.append("Rolling window: off.")
+
+        keep = rebuild = new = None
+        if ids and dsm_layer is not None:
+            try:
+                subset = ping_layer if is_full_range(model, left, right) else build_subset_layer(
+                    ping_layer, ids, "Quick_Summary_Subset"
+                )
+                sites = self.engine.extract_unique_sites(
+                    subset, dem_layer=dsm_layer, persist=False
+                )
+                plan = self.engine.plan_master_viewshed_sync(
+                    sites,
+                    dsm_layer,
+                    suffix=self._suffix_from_ping(ping_layer),
+                    force_rebuild=self.check_force_rebuild.isChecked(),
+                )
+                keep = len(plan.get("keep") or [])
+                rebuild = len(plan.get("rebuild") or [])
+                new = len(plan.get("new") or [])
+            except Exception as exc:
+                lines.append("Masters: plan unavailable ({0}).".format(exc))
+        if keep is not None:
+            lines.append(
+                "Masters: {0} keep · {1} rebuild · {2} new".format(keep, rebuild, new)
+            )
+        lines.append(SELECTION_APPLIES_LINE)
+        self.lbl_quick_summary.setText("\n".join(lines))
+
+    def _extract_sites(self, ping_layer, dem_layer, suffix, persist=True):
         self.progress_label.setText("Extracting Unique Cell Sites...")
         QgsApplication.processEvents()
         return self.engine.extract_unique_sites(
             ping_layer,
             dem_layer=dem_layer,
             suffix=suffix,
+            persist=persist,
         )
 
     @pyqtSlot()
@@ -451,7 +692,10 @@ class TAArcViewshedDialog(QDialog):
         suffix = self._suffix_from_ping(ping_layer)
         self._set_busy(True)
         try:
-            sites_layer = self._extract_sites(ping_layer, dem_layer, suffix)
+            analysis_layer, _ids, _full, _unparseable = self._current_selection(ping_layer)
+            sites_layer = self._extract_sites(
+                analysis_layer, dem_layer, suffix, persist=False
+            )
             plan = self.engine.plan_master_viewshed_sync(
                 sites_layer,
                 dem_layer,
@@ -494,7 +738,17 @@ class TAArcViewshedDialog(QDialog):
 
         try:
             self._step2_enter_busy_ui()
-            sites_layer = self._extract_sites(ping_layer, dem_layer, suffix)
+            analysis_layer, _ids, _full, unparseable = self._current_selection(ping_layer)
+            if unparseable and analysis_layer is not ping_layer:
+                self._log(
+                    "{0} ping(s) with unparseable timestamps are excluded from this selection.".format(
+                        unparseable
+                    )
+                )
+            self._extract_sites(ping_layer, dem_layer, suffix, persist=True)
+            sites_layer = self._extract_sites(
+                analysis_layer, dem_layer, suffix, persist=False
+            )
 
             plan = self.engine.plan_master_viewshed_sync(
                 sites_layer,
@@ -544,14 +798,12 @@ class TAArcViewshedDialog(QDialog):
                 self._step2_cleanup()
 
     def _find_polygon_layers(self, suffix):
-        ta_polygons_layer = None
-        cascade_layer = None
-        for layer in QgsProject.instance().mapLayers().values():
-            name = layer.name()
-            if name.startswith(LAYER_TA_POLYGONS) and name.endswith(suffix):
-                ta_polygons_layer = layer
-            if name.startswith(LAYER_CASCADE) and name.endswith(suffix):
-                cascade_layer = layer
+        ta_polygons_layer = self.engine.find_unique_layer_by_name(
+            "{0}{1}".format(LAYER_TA_POLYGONS, suffix)
+        )
+        cascade_layer = self.engine.find_unique_layer_by_name(
+            "{0}{1}".format(LAYER_CASCADE, suffix)
+        )
         return ta_polygons_layer, cascade_layer
 
     @pyqtSlot()
@@ -583,19 +835,30 @@ class TAArcViewshedDialog(QDialog):
         rolling_window_opts = None
         if self.check_rolling_window.isChecked():
             bin_minutes = ping_layer.customProperty("cell_site_analyser/time_bin_minutes")
+            # Step Size control removed: rolling window always steps 1 bin, equal to Time Bin Size, so quick/full windows align.
             rolling_window_opts = {
                 "window_size": int(self.spin_window_size.value()),
-                "step_size": int(self.spin_step_size.value()),
+                "step_size": 1,
                 "bin_minutes": int(float(bin_minutes)) if bin_minutes not in (None, "", 0, "0") else 0,
             }
 
         try:
-            sites_layer = self._extract_sites(ping_layer, dem_layer, suffix)
+            analysis_layer, _ids, full_range, unparseable = self._current_selection(ping_layer)
+            if unparseable and not full_range:
+                self._log(
+                    "{0} ping(s) with unparseable timestamps are excluded from this selection.".format(
+                        unparseable
+                    )
+                )
+            unique_layer = self._extract_sites(ping_layer, dem_layer, suffix, persist=True)
+            selected_sites = self._extract_sites(
+                analysis_layer, dem_layer, suffix, persist=False
+            )
 
             self.progress_label.setText("Checking Master Viewsheds...")
             QgsApplication.processEvents()
             self.engine.ensure_master_viewsheds(
-                sites_layer,
+                selected_sites,
                 dem_layer,
                 suffix=suffix,
                 auto_update=self.check_auto_update_masters.isChecked(),
@@ -607,8 +870,8 @@ class TAArcViewshedDialog(QDialog):
             self._log(f"Starting cascade polygons with suffix '{suffix}'...")
 
             self.engine.run_cascade_polygons(
-                ping_layer,
-                sites_layer,
+                analysis_layer,
+                unique_layer,
                 rolling_window=rolling_window_opts,
                 progress_callback=self._on_progress,
                 suffix=suffix,

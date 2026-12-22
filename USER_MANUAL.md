@@ -1,4 +1,4 @@
-# Cell Site Data Analyser — User Manual (v2.4.0)
+# Cell Site Data Analyser — User Manual (v2.5.0)
 
 ## Table of contents
 
@@ -41,8 +41,8 @@ The final **Combined Viewshed** rasters show ground that is both **inside the ca
 
 ### From GitHub Release (recommended)
 
-1. Go to [GitHub Releases](https://github.com/hart-gwai/Cell-Site-Data-Analyser/releases) and open the latest stable release (e.g. **v2.4.0**).
-2. Download **`Cell_Site_Data_Analyser_v2.4.0.zip`**.
+1. Go to [GitHub Releases](https://github.com/hart-gwai/Cell-Site-Data-Analyser/releases) and open the latest stable release (e.g. **v2.5.0**).
+2. Download **`Cell_Site_Data_Analyser_v2.5.0.zip`**.
 3. In QGIS: **Plugins → Manage and Install Plugins → Install from ZIP**.
 4. Select the zip file and confirm.
 5. Enable **Cell Site Data Analyser** under the **Installed** tab.
@@ -278,7 +278,7 @@ Both are **required**. Invalid or empty coordinates are skipped.
 | Field | Effect on calculations |
 |-------|--------------------------|
 | **Timestamp column** | Optional. If mapped, each ping gets a normalized timestamp (`yyyy-MM-dd HH:mm:ss`). Required for temporal cascade and rolling window in Step 3. |
-| **Time Bin Size** | Minutes (0–1440). Default: **1**. |
+| **Time Bin Size** | Allowed values: **0, 1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60**. Default: **1**. Any other value stops Step 1 and prepares nothing. **0** disables binning. |
 
 **Time Bin Size — how it changes the data:**
 
@@ -419,7 +419,15 @@ After Step 1, open `Prepared_Ping_Layer` and inspect `sheet_height`, `dem_ground
 | `dem_ground` | DEM value sampled at the site |
 | `dsm_roof` | DSM value sampled at the site |
 
-After Step 1, select this layer as **Target Ping Layer** in the main dialog.
+After Step 1, **Target Ping Layer** is set automatically to the new `Prepared_Ping_Layer`.
+
+---
+
+## 8.9 Quick Time Window (frontline)
+
+Between Step 1 and Step 2, drag the two handles on the timeline to choose whole time bins. Handles snap to bin boundaries, keep at least one bin, and cannot cross. **Last ping**, **Last 10 min**, **Last 30 min**, **Last 60 min**, and **Full analysis** move the handles. The default after Step 1 is **Full analysis**.
+
+This group is selection only. There is no separate run button. The live summary under the dragger is calculated in memory and states that the selection applies to Step 2 and Step 3. Then run Step 2 and Step 3 as usual. A later Full analysis **Run Analysis** replaces the previous scenario results completely.
 
 ---
 
@@ -497,7 +505,6 @@ Masters are **shared** — not duplicated per scenario. If you run Step 1 with a
 |---------|--------|
 | **Apply rolling time window across sequential time bins** | Enables temporal windowing before cascade (see [11.4](#114-rolling-time-window)) |
 | **Window Size** | Number of time bins spanned (default **3**) |
-| **Step Size** | Bins to advance between windows (default **1**) |
 | **Auto-update masters if needed before analysis** | If masters are missing or inadequate, regenerate automatically instead of erroring |
 | **Run Analysis** | Execute cascade + viewshed synthesis |
 
@@ -613,11 +620,12 @@ Empty combined results (terrain blocks all signal in pocket) may appear in subgr
 | Parameter | Default | Effect |
 |-----------|---------|--------|
 | **Window Size** | 3 bins | Calendar span = `(window_size − 1) × bin_minutes` from each window start |
-| **Step Size** | 1 bin | Advance window by `step_size × bin_minutes` |
+
+Rolling always steps 1 bin, equal to Time Bin Size.
 
 **Uses Step 1 Time Bin Size** (from layer metadata; defaults to 1 minute if unset).
 
-**Example:** Bin size = 1 min, Window = 3, Step = 1:
+**Example:** Bin size = 1 min, Window = 3:
 
 - Window 1: minutes 18:00–18:02
 - Window 2: minutes 18:01–18:03
@@ -758,4 +766,4 @@ Pure **geometric** overlap — **no terrain applied yet**. Compare with Combined
 
 ---
 
-*Cell Site Data Analyser v2.4.0 — hart-gwai*
+*Cell Site Data Analyser v2.5.0 — hart-gwai*

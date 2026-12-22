@@ -34,6 +34,21 @@ MANAGED_GROUPS = (
     GROUP_COMBINED_VIEWSHED,
 )
 
+
+def _find_group_recursive(node, group_name):
+    """Find a group by exact name anywhere under *node*."""
+    if node is None:
+        return None
+    for child in node.children():
+        if hasattr(child, "children") and not hasattr(child, "layer"):
+            name = child.name() if hasattr(child, "name") else ""
+            if name == group_name:
+                return child
+            found = _find_group_recursive(child, group_name)
+            if found is not None:
+                return found
+    return None
+
 VISIBLE_OPACITY = 0.6
 VISIBLE_OPACITY_ALPHA = 153  # 60% of 255
 
@@ -109,7 +124,7 @@ def collect_viewshed_rasters(group_name):
     seen_ids = set()
 
     for lookup_name in _group_names_for_lookup(group_name):
-        tree_group = root.findGroup(lookup_name)
+        tree_group = _find_group_recursive(root, lookup_name)
         if tree_group is None:
             continue
 

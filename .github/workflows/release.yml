@@ -28,7 +28,7 @@ jobs:
           cp __init__.py plugin.py logic_engine.py ui_dialog.py \
             csv_prep_dialog.py csv_prep_engine.py symbology_dialog.py \
             symbology_engine.py temporal_dialog.py temporal_engine.py \
-            metadata.txt README.md USER_MANUAL.md "${STAGING}/"
+            quick_time_window.py metadata.txt README.md USER_MANUAL.md "${STAGING}/"
           cp icons/*.svg "${STAGING}/icons/"
           mkdir -p dist
           (cd /tmp && zip -r "${GITHUB_WORKSPACE}/dist/Cell_Site_Data_Analyser_v${VERSION}.zip" "${PLUGIN_DIR}")

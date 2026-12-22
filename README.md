@@ -1,6 +1,6 @@
 # Cell Site Data Analyser
 
-> **Full user manual (v2.4.0):** see [USER_MANUAL.md](USER_MANUAL.md) for complete setup, every option, and methodology.
+> **Full user manual (v2.5.0):** see [USER_MANUAL.md](USER_MANUAL.md) for complete setup, every option, and methodology.
 
 ## User Manual & Guidelines (v2.0.2 — summary)
 
@@ -72,10 +72,13 @@ The plugin reads raw CSV tables. The tool features an auto-mapper in Step 1, but
 
 In the main dialog, select your `Prepared_Ping_Layer`. Step 2 uses the DSM selected in Step 1. 
 
+### Quick Time Window (frontline)
+After Step 1, the **Quick Time Window (frontline)** group lets you drag two handles across the prepared ping timeline. Handles snap to whole time bins. **Last ping**, **Last 10 min**, **Last 30 min**, **Last 60 min**, and **Full analysis** move the handles. The default after Step 1 is the full range. This control is selection only: press **Preview Sync** or **Generate / Update Master Viewsheds** in Step 2, then **Run Analysis** in Step 3. A later Full analysis run replaces the previous scenario results completely.
+
 ### A. The Temporal Logic: Rolling Time Window
 If the target is moving, you can activate the **Rolling Time Window**.
-*   **Window Size (e.g., 3):** The plugin scoops up 3 sequential pings based on time.
-*   **Step Size (e.g., 1):** The window slides forward 1 ping at a time.
+*   **Window Size (e.g., 3):** The plugin scoops up 3 sequential time bins.
+*   **Step:** Rolling always steps 1 bin, equal to Time Bin Size.
 *   **What it does:** Instead of treating every ping as an isolated event, it dissolves the geometries of pings from the *same tower* within that time window, and assigns them a combined timestamp. This ensures that the subsequent Cascade Logic looks for geographic overlaps *across that entire time block*.
 
 ### B. The Geometric Logic: The 3-Tier Cascade Polygons

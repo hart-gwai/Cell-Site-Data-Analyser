@@ -1,0 +1,995 @@
+# -*- coding: utf-8 -*-
+"""Synthetic tests for the simplified Quick Time Window design."""
+
+from __future__ import print_function
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import time
+import traceback
+
+import numpy as np
+from osgeo import gdal, osr
+
+PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PARENT_DIR = os.path.dirname(PLUGIN_DIR)
+if PARENT_DIR not in sys.path:
+    sys.path.insert(0, PARENT_DIR)
+
+from qgis.core import (  # noqa: E402
+    QgsApplication,
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsFeature,
+    QgsField,
+    QgsGeometry,
+    QgsPointXY,
+    QgsProject,
+    QgsRasterLayer,
+    QgsVectorLayer,
+)
+from qgis.PyQt.QtCore import QVariant  # noqa: E402
+from qgis.PyQt.QtWidgets import QPushButton  # noqa: E402
+
+RESULTS = []
+VA_AVAILABLE = False
+
+
+def record(number, name, passed, detail=""):
+    status = "PASS" if passed else "FAIL"
+    RESULTS.append((number, name, passed, detail))
+    line = "TEST {0}: {1} — {2}".format(number, status, name)
+    if detail:
+        line += " | " + detail
+    print(line)
+
+
+def _import_plugin():
+    plugins_dir = os.path.join(
+        os.environ.get("QGIS_PREFIX_PATH", r"C:\Program Files\QGIS 3.34.7\apps\qgis-ltr"),
+        "python",
+        "plugins",
+    )
+    if plugins_dir not in sys.path:
+        sys.path.insert(0, plugins_dir)
+    from processing.core.Processing import Processing
+
+    Processing.initialize()
+    global VA_AVAILABLE
+    try:
+        import processing
+
+        VA_AVAILABLE = processing.algorithmById("visibility:viewshed") is not None
+    except Exception:
+        VA_AVAILABLE = False
+
+
+class DummyIface(object):
+    def mapCanvas(self):
+        raise RuntimeError("no canvas")
+
+    def layerTreeView(self):
+        return None
+
+
+def write_raster(path, value, epsg, origin, pixel, size, nodata=None, dtype=None):
+    driver = gdal.GetDriverByName("GTiff")
+    gdal_type = dtype if dtype is not None else gdal.GDT_Float64
+    dataset = driver.Create(path, size, size, 1, gdal_type)
+    dataset.SetGeoTransform([origin[0], pixel, 0.0, origin[1], 0.0, -pixel])
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(epsg)
+    dataset.SetProjection(srs.ExportToWkt())
+    band = dataset.GetRasterBand(1)
+    fill = nodata if nodata is not None else value
+    np_dtype = np.float64 if gdal_type == gdal.GDT_Float64 else np.uint8
+    array = np.full((size, size), value, dtype=np_dtype)
+    band.WriteArray(array)
+    if nodata is not None:
+        band.SetNoDataValue(float(nodata))
+    dataset.FlushCache()
+    dataset = None
+
+
+def file_digest(path):
+    hasher = hashlib.sha256()
+    with open(path, "rb") as handle:
+        hasher.update(handle.read())
+    return hasher.hexdigest()
+
+
+def count_named(name):
+    return len(QgsProject.instance().mapLayersByName(name))
+
+
+def group_count(name):
+    found = []
+
+    def walk(node):
+        for child in node.children():
+            if hasattr(child, "children") and not hasattr(child, "layer"):
+                if child.name() == name:
+                    found.append(child)
+                walk(child)
+
+    walk(QgsProject.instance().layerTreeRoot())
+    return len(found)
+
+
+def list_project_files(root):
+    files = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for filename in filenames:
+            files.append(os.path.join(dirpath, filename))
+    return files
+
+
+class Harness(object):
+    def __init__(self, workdir):
+        self.workdir = workdir
+        self.project_path = os.path.join(workdir, "qtw_test.qgs")
+        project = QgsProject.instance()
+        project.clear()
+        project.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+        if not project.write(self.project_path):
+            raise RuntimeError("Could not save test project")
+        from cell_site_data_analyser.csv_prep_engine import CsvPrepEngine
+        from cell_site_data_analyser.logic_engine import TAArcViewshedEngine
+
+        self.prep = CsvPrepEngine()
+        self.engine = TAArcViewshedEngine(None)
+        # Step 2/3 masters and DSM use EPSG:2326. Cover the test sites with a wide raster.
+        self.dem = self._raster("dem.tif", 10.0, 2326, (830000, 825000), 50, 200)
+        self.dsm = self._raster("dsm.tif", 12.0, 2326, (830000, 825000), 50, 200)
+
+    def _raster(self, name, value, epsg, origin, pixel, size):
+        path = os.path.join(self.workdir, name)
+        write_raster(path, value, epsg, origin, pixel, size)
+        layer = QgsRasterLayer(path, name)
+        if not layer.isValid():
+            raise RuntimeError("Invalid raster: " + path)
+        QgsProject.instance().addMapLayer(layer, False)
+        return layer
+
+    def source_layer(self, rows):
+        layer = QgsVectorLayer("Point?crs=EPSG:4326", "source_pings", "memory")
+        provider = layer.dataProvider()
+        provider.addAttributes(
+            [
+                QgsField("Cell_Site", QVariant.String),
+                QgsField("Min of minD", QVariant.String),
+                QgsField("Max of maxD", QVariant.String),
+                QgsField("Start_Azimuth", QVariant.String),
+                QgsField("End_Azimuth", QVariant.String),
+                QgsField("Height", QVariant.String),
+                QgsField("Timestamp", QVariant.String),
+                QgsField("Longitude", QVariant.String),
+                QgsField("Latitude", QVariant.String),
+            ]
+        )
+        layer.updateFields()
+        features = []
+        for row in rows:
+            feat = QgsFeature(layer.fields())
+            lon = row.get("lon", 114.15)
+            lat = row.get("lat", 22.28)
+            feat.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(lon, lat)))
+            feat.setAttributes(
+                [
+                    row.get("site", "SITE_A"),
+                    row.get("min_r", "0"),
+                    row.get("max_r", "200"),
+                    row.get("start_az", "0"),
+                    row.get("end_az", "90"),
+                    row.get("height", "10"),
+                    row.get("timestamp", "2026-12-14 10:00:00"),
+                    str(lon),
+                    str(lat),
+                ]
+            )
+            features.append(feat)
+        provider.addFeatures(features)
+        layer.updateExtents()
+        QgsProject.instance().addMapLayer(layer, False)
+        return layer
+
+    def mapping(self):
+        from cell_site_data_analyser.csv_prep_engine import NONE_CHOICE
+
+        return {
+            "tower": "Cell_Site",
+            "min_r": "Min of minD",
+            "max_r": "Max of maxD",
+            "start_az": "Start_Azimuth",
+            "end_az": "End_Azimuth",
+            "azimuth": NONE_CHOICE,
+            "timestamp": "Timestamp",
+            "observer_h": "Height",
+            "x": "Longitude",
+            "y": "Latitude",
+        }
+
+    def prepare(self, rows, suffix, bin_minutes=5):
+        source = self.source_layer(rows)
+        return self.prep.prepare_layer(
+            source,
+            self.mapping(),
+            dem_layer=self.dem,
+            dsm_layer=self.dsm,
+            time_bin_minutes=bin_minutes,
+            suffix=suffix,
+        )
+
+    def hk_point(self, lon=114.15, lat=22.28):
+        transform = QgsCoordinateTransform(
+            QgsCoordinateReferenceSystem("EPSG:4326"),
+            QgsCoordinateReferenceSystem("EPSG:2326"),
+            QgsProject.instance(),
+        )
+        return transform.transform(QgsPointXY(lon, lat))
+
+    def plant_master(self, tower, lon=114.15, lat=22.28, epsg=2326, half=2500, pixel=10):
+        point = self.hk_point(lon, lat)
+        origin = (point.x() - half, point.y() + half)
+        size = int((half * 2) / pixel)
+        folder = os.path.join(self.workdir, "Master Viewshed")
+        os.makedirs(folder, exist_ok=True)
+        stem = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in tower)
+        path = os.path.join(folder, "{0}_viewshed.tif".format(stem))
+        write_raster(path, 1, epsg, origin, pixel, size, nodata=255, dtype=gdal.GDT_Byte)
+        self.engine.master_viewshed_paths[tower.upper()] = path
+        return path
+
+    def run_analysis(self, ping_layer, suffix, rolling=None, selected_ids=None, full_layer=None):
+        from cell_site_data_analyser.quick_time_window import build_subset_layer
+
+        full_layer = full_layer if full_layer is not None else ping_layer
+        analysis_layer = ping_layer
+        if selected_ids is not None:
+            analysis_layer = build_subset_layer(full_layer, selected_ids, full_layer.name())
+        unique = self.engine.extract_unique_sites(
+            full_layer, dem_layer=self.dsm, suffix=suffix, persist=True
+        )
+        self.engine.extract_unique_sites(
+            analysis_layer, dem_layer=self.dsm, suffix=suffix, persist=False
+        )
+        self.engine.run_cascade_polygons(
+            analysis_layer, unique, rolling_window=rolling, suffix=suffix
+        )
+        ta = self.engine.find_unique_layer_by_name("Cell Site Arcs{0}".format(suffix))
+        cascade = self.engine.find_unique_layer_by_name(
+            "Overlapped Cell Site Arcs{0}".format(suffix)
+        )
+        ok = self.engine.multiply_and_crop_rasters(ta, cascade, self.dsm, suffix=suffix)
+        return ok, unique, ta, cascade
+
+
+def two_site_rows():
+    rows = []
+    for minute in range(0, 120, 5):
+        hour = 10 + (minute // 60)
+        mins = minute % 60
+        stamp = "2026-12-14 {0:02d}:{1:02d}:15".format(hour, mins)
+        site = "SITE_A" if minute < 60 else "SITE_B"
+        lon = 114.15 if site == "SITE_A" else 114.16
+        rows.append({"site": site, "timestamp": stamp, "lon": lon, "lat": 22.28})
+    rows.append(
+        {"site": "SITE_A", "timestamp": "not-a-time", "lon": 114.15, "lat": 22.28}
+    )
+    return rows
+
+
+def run_tests():
+    QgsApplication.setPrefixPath(os.environ.get("QGIS_PREFIX_PATH", ""), True)
+    app = QgsApplication([], True)
+    app.initQgis()
+    _import_plugin()
+
+    from cell_site_data_analyser.csv_prep_engine import (
+        TIME_BIN_SIZE_ERROR,
+        validate_time_bin_minutes,
+    )
+    from cell_site_data_analyser.logic_engine import TAArcViewshedEngine
+    from cell_site_data_analyser.quick_time_window import (
+        build_timeline_model,
+        clamp_handles,
+        is_full_range,
+        selected_feature_ids,
+        snap_handle_index,
+    )
+    from cell_site_data_analyser.ui_dialog import TAArcViewshedDialog
+
+    workdir = tempfile.mkdtemp(prefix="csa_qtw_")
+    harness = Harness(workdir)
+
+    try:
+        before_layers = set(QgsProject.instance().mapLayers().keys())
+        stopped = []
+        for bad in (7, 90):
+            try:
+                validate_time_bin_minutes(bad)
+                stopped.append(False)
+            except ValueError as exc:
+                stopped.append(str(exc) == TIME_BIN_SIZE_ERROR)
+            try:
+                harness.prepare(
+                    [{"timestamp": "2026-12-14 10:00:00"}],
+                    "_bad{0}".format(bad),
+                    bin_minutes=bad,
+                )
+                stopped.append(False)
+            except ValueError as exc:
+                stopped.append(str(exc) == TIME_BIN_SIZE_ERROR)
+        after_layers = set(QgsProject.instance().mapLayers().keys())
+        prepared_created = False
+        for lid in after_layers - before_layers:
+            layer = QgsProject.instance().mapLayer(lid)
+            if layer is not None and layer.name().startswith("Prepared_Ping_Layer_bad"):
+                prepared_created = True
+        record(
+            1,
+            "Time Bin Size 7 and 90 stop Step 1 and prepare nothing",
+            all(stopped) and not prepared_created,
+            "stopped={0}; prepared_created={1}".format(stopped, prepared_created),
+        )
+
+        rows = two_site_rows()
+        prepared = harness.prepare(rows, "_qtw", bin_minutes=5)
+        ranges_raw = prepared.customProperty("cell_site_analyser/bin_actual_ping_ranges")
+        record(
+            2,
+            "Step 1 stores cell_site_analyser/bin_actual_ping_ranges",
+            bool(ranges_raw) and "2026-12-14 10:00" in str(ranges_raw),
+            str(ranges_raw)[:120],
+        )
+
+        dialog = TAArcViewshedDialog(DummyIface())
+        dialog.combo_pings.setLayer(prepared)
+        dialog._on_ping_layer_changed(prepared)
+        buttons = [btn.text() for btn in dialog.findChildren(QPushButton)]
+        left, right = dialog.timeline.handles()
+        model = dialog._quick_model
+        record(
+            3,
+            "Dragger is selection only; no Run Quick Time Window button; default is full range",
+            "Run Quick Time Window" not in buttons
+            and model is not None
+            and is_full_range(model, left, right)
+            and left == 0
+            and right == len(model["bins"]),
+            "handles={0},{1}; bins={2}".format(
+                left, right, 0 if model is None else len(model["bins"])
+            ),
+        )
+
+        snapped = snap_handle_index(1.4, len(model["bins"]), is_right=False)
+        crossed = clamp_handles(5, 5, len(model["bins"]))
+        dialog.timeline.set_handles(3, 3)
+        after_cross = dialog.timeline.handles()
+        record(
+            4,
+            "Handles snap to bins, keep at least one bin, and cannot cross",
+            snapped == 1
+            and crossed[1] > crossed[0]
+            and after_cross[1] > after_cross[0]
+            and (after_cross[1] - after_cross[0]) >= 1,
+            "snap={0}; clamp={1}; after={2}".format(snapped, crossed, after_cross),
+        )
+
+        expected = {
+            "Last ping": (len(model["bins"]) - 1, len(model["bins"])),
+            "Last 10 min": (max(0, len(model["bins"]) - 2), len(model["bins"])),
+            "Last 30 min": (max(0, len(model["bins"]) - 6), len(model["bins"])),
+            "Last 60 min": (max(0, len(model["bins"]) - 12), len(model["bins"])),
+            "Full analysis": (0, len(model["bins"])),
+        }
+        button_ok = True
+        details = []
+        for name, want in expected.items():
+            dialog._apply_quick_button(name)
+            got = dialog.timeline.handles()
+            details.append("{0}={1}".format(name, got))
+            if got != want:
+                button_ok = False
+        record(
+            5,
+            "Each quick button moves handles the right number of bins; Full analysis resets",
+            button_ok,
+            "; ".join(details),
+        )
+
+        before_files = set(list_project_files(workdir))
+        before_layer_ids = set(QgsProject.instance().mapLayers().keys())
+        master_dir = os.path.join(workdir, "Master Viewshed")
+        master_existed = os.path.isdir(master_dir)
+        dialog._apply_quick_button("Last 60 min")
+        dialog._refresh_quick_summary()
+        summary = dialog.lbl_quick_summary.text()
+        after_files = set(list_project_files(workdir))
+        after_layer_ids = set(QgsProject.instance().mapLayers().keys())
+        record(
+            6,
+            "Live summary updates on drag/button and creates no masters, layers, files, or folders",
+            "Selection applies to Step 2 and Step 3." in summary
+            and "Ping count:" in summary
+            and after_files == before_files
+            and after_layer_ids == before_layer_ids
+            and os.path.isdir(master_dir) == master_existed,
+            summary.replace("\n", " | ")[:240],
+        )
+
+        dialog._apply_quick_button("Last 60 min")
+        analysis_layer, ids, full, unparseable = dialog._current_selection(prepared)
+        selected_sites = harness.engine.extract_unique_sites(
+            analysis_layer, dem_layer=harness.dsm, suffix="_qtw", persist=False
+        )
+        selected_names = sorted(
+            {str(feat["Cell_Site"]) for feat in selected_sites.getFeatures()}
+        )
+        unique_full = harness.engine.extract_unique_sites(
+            prepared, dem_layer=harness.dsm, suffix="_qtw", persist=True
+        )
+        unique_names = sorted(
+            {str(feat["Cell_Site"]) for feat in unique_full.getFeatures()}
+        )
+        plan = harness.engine.plan_master_viewshed_sync(
+            selected_sites, harness.dsm, suffix="_qtw"
+        )
+        plan_towers = sorted(
+            [item["tower"] for item in (plan["keep"] + plan["rebuild"] + plan["new"])]
+        )
+        record(
+            7,
+            "Step 2 plans masters only for sites in the selected bins; Unique_Cell_Sites not shrunk",
+            (not full)
+            and selected_names == ["SITE_B"]
+            and unique_names == ["SITE_A", "SITE_B"]
+            and plan_towers == ["SITE_B"]
+            and unique_full.featureCount() == 2,
+            "selected={0}; unique={1}; plan={2}; unparseable={3}; VA={4}".format(
+                selected_names, unique_names, plan_towers, unparseable, VA_AVAILABLE
+            ),
+        )
+
+        empty_rows = [
+            {"site": "SITE_A", "timestamp": "2026-12-14 10:00:10"},
+            {"site": "SITE_A", "timestamp": "2026-12-14 10:20:10"},
+        ]
+        empty_layer = harness.prepare(empty_rows, "_empty", bin_minutes=5)
+        empty_model = build_timeline_model(empty_layer)
+        gap_index = None
+        for index, bin_start in enumerate(empty_model["bins"]):
+            if not empty_model["features_by_bin"].get(bin_start):
+                gap_index = index
+                break
+        empty_stopped = False
+        empty_detail = "no gap bin"
+        if gap_index is not None:
+            dialog.combo_pings.setLayer(empty_layer)
+            dialog._on_ping_layer_changed(empty_layer)
+            dialog.timeline.set_handles(gap_index, gap_index + 1)
+            before = set(QgsProject.instance().mapLayers().keys())
+            try:
+                dialog._current_selection(empty_layer)
+            except ValueError as exc:
+                empty_stopped = "no pings" in str(exc).lower()
+                empty_detail = str(exc)
+            gap_ids = selected_feature_ids(empty_model, gap_index, gap_index + 1)
+            if gap_ids:
+                empty_stopped = False
+                empty_detail += " | gap still had features"
+            after = set(QgsProject.instance().mapLayers().keys())
+            created = []
+            for lid in after - before:
+                layer = QgsProject.instance().mapLayer(lid)
+                if layer is not None:
+                    created.append(layer.name())
+            empty_stopped = empty_stopped and not created
+        record(
+            8,
+            "Empty selected bins stop Step 2 and Step 3 and create nothing",
+            empty_stopped,
+            empty_detail,
+        )
+
+        dialog.combo_pings.setLayer(prepared)
+        dialog._on_ping_layer_changed(prepared)
+        path_a = harness.plant_master("SITE_A", lon=114.15)
+        path_b = harness.plant_master("SITE_B", lon=114.16)
+        digest_a = file_digest(path_a)
+        digest_b = file_digest(path_b)
+        mtime_a = os.path.getmtime(path_a)
+        mtime_b = os.path.getmtime(path_b)
+
+        dialog._apply_quick_button("Last 60 min")
+        _layer, quick_ids, _full, _unp = dialog._current_selection(prepared)
+        ok_quick, unique_quick, ta_quick, cascade_quick = harness.run_analysis(
+            prepared, "_qtw", selected_ids=quick_ids, full_layer=prepared
+        )
+        record(
+            9,
+            "Quick Last 60 min analysis with planted masters completes",
+            bool(ok_quick) and unique_quick.featureCount() == 2,
+            "ok={0}; unique={1}; VA installed={2}".format(
+                ok_quick, unique_quick.featureCount(), VA_AVAILABLE
+            ),
+        )
+
+        time.sleep(1.1)
+        dialog._apply_quick_button("Full analysis")
+        ok_full, unique_full2, ta_full, cascade_full = harness.run_analysis(
+            prepared, "_qtw"
+        )
+        counts = {
+            "Cell Site Arcs": count_named("Cell Site Arcs_qtw"),
+            "Overlapped": count_named("Overlapped Cell Site Arcs_qtw"),
+            "Viewshed arcs": group_count("Viewshed arcs_qtw"),
+            "Combined": group_count("Combined Viewshed_qtw"),
+        }
+        reused = (
+            file_digest(path_a) == digest_a
+            and file_digest(path_b) == digest_b
+            and os.path.getmtime(path_a) == mtime_a
+            and os.path.getmtime(path_b) == mtime_b
+        )
+        record(
+            10,
+            "Full analysis replaces quick results completely; masters reused",
+            bool(ok_full)
+            and counts["Cell Site Arcs"] == 1
+            and counts["Overlapped"] == 1
+            and counts["Viewshed arcs"] == 1
+            and counts["Combined"] == 1
+            and reused
+            and unique_full2.featureCount() == 2,
+            "counts={0}; reused={1}; planted masters used because VA installed={2}".format(
+                counts, reused, VA_AVAILABLE
+            ),
+        )
+
+        ta_count = ta_full.featureCount()
+        cascade_count = cascade_full.featureCount()
+        ok_rerun, _u, ta_rerun, cascade_rerun = harness.run_analysis(prepared, "_qtw")
+        record(
+            11,
+            "Exact re-run replaces results with identical counts and no duplicates",
+            bool(ok_rerun)
+            and ta_rerun.featureCount() == ta_count
+            and cascade_rerun.featureCount() == cascade_count
+            and count_named("Cell Site Arcs_qtw") == 1
+            and group_count("Viewshed arcs_qtw") == 1
+            and group_count("Combined Viewshed_qtw") == 1,
+            "ta {0}->{1}; cascade {2}->{3}".format(
+                ta_count,
+                ta_rerun.featureCount(),
+                cascade_count,
+                cascade_rerun.featureCount(),
+            ),
+        )
+
+        rolling = {"window_size": 3, "step_size": 9, "bin_minutes": 5}
+        ok_roll, _u, ta_roll, _c = harness.run_analysis(
+            prepared, "_qtw", rolling=rolling
+        )
+        record(
+            12,
+            "Window Size change then Run Analysis replaces results; old Step Size ignored",
+            bool(ok_roll)
+            and count_named("Cell Site Arcs_qtw") == 1
+            and ta_roll.featureCount() != ta_count,
+            "rolling ta count={0}; previous={1}".format(ta_roll.featureCount(), ta_count),
+        )
+
+        has_step_control = hasattr(dialog, "spin_step_size")
+        comment = (
+            "# Step Size control removed: rolling window always steps 1 bin, "
+            "equal to Time Bin Size, so quick/full windows align."
+        )
+        ui_text = open(os.path.join(PLUGIN_DIR, "ui_dialog.py"), encoding="utf-8").read()
+        engine_text = open(
+            os.path.join(PLUGIN_DIR, "logic_engine.py"), encoding="utf-8"
+        ).read()
+        manual = open(os.path.join(PLUGIN_DIR, "USER_MANUAL.md"), encoding="utf-8").read()
+        readme = open(os.path.join(PLUGIN_DIR, "README.md"), encoding="utf-8").read()
+        dialog.combo_pings.setLayer(prepared)
+        dialog._on_ping_layer_changed(prepared)
+        label_5 = dialog.lbl_rolling_step.text()
+        prepared_1 = harness.prepare(rows, "_bin1", bin_minutes=1)
+        dialog.combo_pings.setLayer(prepared_1)
+        dialog._on_ping_layer_changed(prepared_1)
+        label_1 = dialog.lbl_rolling_step.text()
+        record(
+            13,
+            "No Step Size control; rolling labels step 1 bin; comment present; docs have no Step Size",
+            (not has_step_control)
+            and "steps 1 bin" in label_5
+            and "5 min" in label_5
+            and "steps 1 bin" in label_1
+            and "1 min" in label_1
+            and comment in ui_text
+            and comment in engine_text
+            and "Step Size" not in manual
+            and "Step Size" not in readme,
+            "label5={0}; label1={1}".format(label_5, label_1),
+        )
+
+        old_layer = harness.prepare(rows, "_old7", bin_minutes=5)
+        old_layer.setCustomProperty("cell_site_analyser/time_bin_minutes", 7)
+        dialog.combo_pings.setLayer(old_layer)
+        dialog._on_ping_layer_changed(old_layer)
+        analysis_layer, ids, full, _unp = dialog._current_selection(old_layer)
+        record(
+            14,
+            "Old prepared layer with bin size 7 disables the dragger; full-range run drops no pings",
+            dialog._quick_force_full
+            and full
+            and analysis_layer is old_layer
+            and analysis_layer.featureCount() == old_layer.featureCount(),
+            "force_full={0}; pings={1}".format(
+                dialog._quick_force_full, analysis_layer.featureCount()
+            ),
+        )
+
+        root = QgsProject.instance().layerTreeRoot()
+        nest = root.addGroup("User Nested Folder")
+        existing = harness.engine.find_unique_group_by_name("Viewshed arcs_qtw")
+        if existing is not None:
+            cloned = existing.clone()
+            nest.insertChildNode(0, cloned)
+            existing.parent().removeChildNode(existing)
+        ok_nested, _u, _ta, _c = harness.run_analysis(prepared, "_qtw")
+        nested_group = harness.engine.find_unique_group_by_name("Viewshed arcs_qtw")
+        nested_parent = nested_group.parent().name() if nested_group is not None else ""
+        record(
+            15,
+            "Nested scenario groups are reused in place; no duplicate top-level groups",
+            bool(ok_nested)
+            and group_count("Viewshed arcs_qtw") == 1
+            and nested_parent == "User Nested Folder",
+            "parent={0}; count={1}".format(
+                nested_parent, group_count("Viewshed arcs_qtw")
+            ),
+        )
+
+        gpkg = None
+        for dirpath, _d, filenames in os.walk(workdir):
+            for filename in filenames:
+                if filename == "Cell Site Arcs_qtw.gpkg":
+                    gpkg = os.path.join(dirpath, filename)
+        original_bytes = open(gpkg, "rb").read()
+        layer = harness.engine.find_unique_layer_by_name("Cell Site Arcs_qtw")
+        source_before = layer.source() if layer is not None else ""
+        lock_handle = open(gpkg, "r+b")
+        locked_error = ""
+        try:
+            harness.run_analysis(prepared, "_qtw")
+        except Exception as exc:
+            locked_error = str(exc)
+        finally:
+            lock_handle.close()
+        after_bytes = open(gpkg, "rb").read()
+        upd_files = [
+            path
+            for path in list_project_files(workdir)
+            if "_upd" in os.path.basename(path).lower()
+        ]
+        layer_after = harness.engine.find_unique_layer_by_name("Cell Site Arcs_qtw")
+        source_after = layer_after.source() if layer_after is not None else source_before
+        expected_tail = (
+            "It may be locked or open in another program. "
+            "Close anything using it and press Run Analysis again."
+        )
+        locked_path_ok = False
+        if locked_error.startswith("Cannot write ") and expected_tail in locked_error:
+            written_path = locked_error[len("Cannot write ") :].split(". It may be locked", 1)[0]
+            locked_path_ok = os.path.normpath(written_path) == os.path.normpath(gpkg)
+        record(
+            16,
+            "Locked GeoPackage stops with the exact error; bytes, source, and no _upd file",
+            locked_path_ok
+            and after_bytes == original_bytes
+            and not upd_files
+            and os.path.normpath(source_after.split("|")[0])
+            == os.path.normpath(source_before.split("|")[0]),
+            "error={0}; upd={1}".format(locked_error, upd_files),
+        )
+
+        def fail_case(mutate):
+            harness.engine.master_viewshed_paths = {}
+            path = harness.plant_master("SITE_A", lon=114.15)
+            harness.plant_master("SITE_B", lon=114.16)
+            mutate(path)
+            try:
+                harness.run_analysis(prepared, "_fail")
+                return False, "run succeeded"
+            except Exception as exc:
+                text = str(exc)
+                ok = (
+                    "failed at site" in text
+                    and "SITE_A" in text
+                    and path in text
+                    and "GDAL:" in text
+                )
+                return ok, text
+
+        def corrupt(path):
+            with open(path, "wb") as handle:
+                handle.write(b"not-a-tiff")
+
+        def missing(path):
+            os.remove(path)
+            harness.engine.master_viewshed_paths["SITE_A"] = path
+
+        def wrong_crs(path):
+            write_raster(
+                path,
+                1,
+                4326,
+                (114.14, 22.29),
+                0.001,
+                40,
+                nodata=255,
+                dtype=gdal.GDT_Byte,
+            )
+
+        def wrong_extent(path):
+            write_raster(
+                path,
+                1,
+                2326,
+                (800000, 800000),
+                10,
+                5,
+                nodata=255,
+                dtype=gdal.GDT_Byte,
+            )
+
+        ok_corrupt, detail_corrupt = fail_case(corrupt)
+        record(
+            17,
+            "Corrupt/truncated master TIFF stops Run Analysis loudly",
+            ok_corrupt,
+            detail_corrupt[:240],
+        )
+        ok_missing, detail_missing = fail_case(missing)
+        record(
+            18,
+            "Missing master file stops Run Analysis loudly",
+            ok_missing,
+            detail_missing[:240],
+        )
+        ok_crs, detail_crs = fail_case(wrong_crs)
+        record(
+            19,
+            "Master with wrong CRS stops Run Analysis loudly",
+            ok_crs,
+            detail_crs[:240],
+        )
+        ok_ext, detail_ext = fail_case(wrong_extent)
+        record(
+            20,
+            "Master extent not covering the arc stops Run Analysis loudly",
+            ok_ext,
+            detail_ext[:240],
+        )
+
+        engine = harness.engine
+        engine.master_viewshed_paths = {}
+        harness.plant_master("SITE_A", lon=114.15)
+        engine.dem_layer = harness.dsm
+        empty_feat = QgsFeature()
+        empty_feat.setGeometry(QgsGeometry())
+        empty_ok = False
+        empty_msg = ""
+        try:
+            engine._compute_clipped_viewshed_binary(
+                empty_feat,
+                "ta",
+                1,
+                ["SITE_A"],
+                ["SITE_A"],
+                workdir,
+                "2026-12-14 10_00",
+                "SITE_A",
+            )
+        except Exception as exc:
+            empty_msg = str(exc)
+            empty_ok = "SITE_A" in empty_msg and "GDAL:" in empty_msg
+        record(
+            21,
+            "Empty cutline mask is caught and never silently skipped",
+            empty_ok,
+            empty_msg[:240],
+        )
+
+        point = harness.hk_point()
+        multi = QgsGeometry.fromWkt(
+            "MULTIPOLYGON((({0} {1}, {2} {1}, {2} {3}, {0} {3}, {0} {1})),"
+            "(({4} {5}, {6} {5}, {6} {7}, {4} {7}, {4} {5})))".format(
+                point.x() - 40,
+                point.y() - 40,
+                point.x() - 10,
+                point.y() - 10,
+                point.x() + 10,
+                point.y() + 10,
+                point.x() + 40,
+                point.y() + 40,
+            )
+        )
+        multi_layer = QgsVectorLayer("MultiPolygon?crs=EPSG:2326", "multi", "memory")
+        provider = multi_layer.dataProvider()
+        provider.addAttributes(
+            [
+                QgsField("Participating_Towers", QVariant.String),
+                QgsField("Timestamp", QVariant.String),
+            ]
+        )
+        multi_layer.updateFields()
+        multi_feat = QgsFeature(multi_layer.fields())
+        multi_feat.setGeometry(multi)
+        multi_feat.setAttributes(["SITE_A", "2026-12-14 10:00:00"])
+        provider.addFeature(multi_feat)
+        multi_feat = next(multi_layer.getFeatures())
+        multi_ok = False
+        multi_msg = ""
+        try:
+            computed = engine._compute_clipped_viewshed_binary(
+                multi_feat,
+                "cascade",
+                1,
+                ["SITE_A"],
+                ["SITE_A"],
+                workdir,
+                "2026-12-14 10_00",
+                "SITE_A",
+            )
+            multi_ok = computed is not None and computed["binary"].size > 0
+            multi_msg = "cells={0}".format(computed["binary"].size)
+        except Exception as exc:
+            multi_msg = str(exc)
+        record(
+            22,
+            "MultiPolygon cascade pocket writes a non-empty mask and crops",
+            multi_ok,
+            multi_msg,
+        )
+
+        crop_dir = tempfile.mkdtemp(prefix="csa_crop_")
+        crop_master = os.path.join(crop_dir, "SITE_A_viewshed.tif")
+        write_raster(
+            crop_master,
+            1,
+            2326,
+            (836000, 820800),
+            10,
+            80,
+            nodata=255,
+            dtype=gdal.GDT_Byte,
+        )
+        ds = gdal.Open(crop_master, gdal.GA_Update)
+        band = ds.GetRasterBand(1)
+        arr = np.ones((80, 80), dtype=np.uint8)
+        arr[0:10, :] = 0
+        band.WriteArray(arr)
+        band.SetNoDataValue(255)
+        ds.FlushCache()
+        ds = None
+        crop_engine = TAArcViewshedEngine(None)
+        crop_engine.master_viewshed_paths = {"SITE_A": crop_master}
+
+        class Dummy(object):
+            def crs(self):
+                return QgsCoordinateReferenceSystem("EPSG:2326")
+
+        crop_engine.dem_layer = Dummy()
+        crop_layer = QgsVectorLayer("Polygon?crs=EPSG:2326", "arc", "memory")
+        crop_provider = crop_layer.dataProvider()
+        crop_provider.addAttributes(
+            [
+                QgsField("Cell_Site", QVariant.String),
+                QgsField("Timestamp", QVariant.String),
+            ]
+        )
+        crop_layer.updateFields()
+        crop_feat = QgsFeature(crop_layer.fields())
+        crop_feat.setGeometry(
+            QgsGeometry.fromWkt(
+                "POLYGON((836200 820400, 836400 820400, 836400 820600, "
+                "836200 820600, 836200 820400))"
+            )
+        )
+        crop_feat.setAttributes(["SITE_A", "2026-12-14 21:39:00"])
+        crop_provider.addFeature(crop_feat)
+        crop_feat = next(crop_layer.getFeatures())
+        computed = crop_engine._compute_clipped_viewshed_binary(
+            crop_feat, "ta", "1", ["SITE_A"], ["SITE_A"], crop_dir
+        )
+        baseline = {
+            "shape": [20, 20],
+            "visible": 400,
+            "cells": 400,
+            "nodata": 255.0,
+            "geotransform": [836200.0, 10.0, 0.0, 820600.0, 0.0, -10.0],
+            "digest": "0079d2325677ad3cfaaddbfbdb147eb14846330f2d791fe64f9d9480cb97a798",
+        }
+        got = {
+            "shape": list(computed["binary"].shape),
+            "visible": int(computed["binary"].sum()),
+            "cells": int(computed["binary"].size),
+            "nodata": computed["meta"]["nodata"],
+            "geotransform": list(computed["meta"]["geotransform"]),
+            "digest": computed["digest"],
+        }
+        record(
+            23,
+            "Valid masters crop identically to v2.4.0 bounds, nodata, and cell counts",
+            got == baseline,
+            json.dumps(got),
+        )
+
+        joined = []
+        for name in (
+            "logic_engine.py",
+            "ui_dialog.py",
+            "quick_time_window.py",
+            "csv_prep_engine.py",
+        ):
+            joined.append(
+                open(os.path.join(PLUGIN_DIR, name), encoding="utf-8").read()
+            )
+        joined = "\n".join(joined)
+        record(
+            24,
+            "No sidecar, fingerprint, skip-overlap, settings-changed dialog, _upd fallback, or silent warp skip",
+            "bin_actual_ping_ranges" in joined
+            and "settings fingerprint" not in joined.lower()
+            and "skip overlap" not in joined.lower()
+            and "settings-changed" not in joined.lower()
+            and "_upd.gpkg" not in joined
+            and "_upd_" not in joined
+            and "actual_nodata = -9999" not in joined
+            and "except Exception as exc:" not in joined.split("def _compute_viewshed_pass_records")[1].split("def _run_viewshed_analysis_pass")[0],
+            "source scan",
+        )
+
+        RESULTS.append(
+            (
+                25,
+                "Known answers",
+                None,
+                "not run — Wu Kau Tang and Tate's Cairn fixtures are not in this repository",
+            )
+        )
+        print(
+            "TEST 25: NOT RUN — Known answers | Wu Kau Tang and Tate's Cairn fixtures are not in this repository"
+        )
+
+        dialog.close()
+    except Exception:
+        traceback.print_exc()
+        record(99, "Unhandled test exception", False, traceback.format_exc())
+    finally:
+        print("")
+        print("Visibility Analysis installed: {0}".format(VA_AVAILABLE))
+        if not VA_AVAILABLE:
+            print(
+                "Visibility Analysis is not installed. Step 2 master generation was not run. "
+                "Step 3 paths used planted EPSG:2326 master rasters."
+            )
+        failed = [item for item in RESULTS if item[2] is False]
+        print(
+            "QTW tests: {0} passed, {1} failed, {2} not run".format(
+                sum(1 for item in RESULTS if item[2] is True),
+                len(failed),
+                sum(1 for item in RESULTS if item[2] is None),
+            )
+        )
+        app.exitQgis()
+        return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(run_tests())
