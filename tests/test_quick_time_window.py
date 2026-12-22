@@ -430,6 +430,23 @@ def run_tests():
         )
 
         dialog._apply_quick_button("Last 60 min")
+        kept_before = dialog.timeline.handles()
+        dummy = QgsVectorLayer("Point?crs=EPSG:4326", "step2_side_effect", "memory")
+        QgsProject.instance().addMapLayer(dummy, False)
+        dialog._set_busy(True)
+        dialog._set_busy(False)
+        dialog._on_ping_layer_changed(prepared)
+        kept_after = dialog.timeline.handles()
+        record(
+            34,
+            "Time Window selection stays the same after Step 2 layer refresh",
+            kept_before == kept_after
+            and kept_after != (0, len(model["bins"]))
+            and "Ping count:" in dialog.lbl_quick_summary.text(),
+            "before={0}; after={1}".format(kept_before, kept_after),
+        )
+
+        dialog._apply_quick_button("Last 60 min")
         analysis_layer, ids, full, unparseable = dialog._current_selection(prepared)
         selected_sites = harness.engine.extract_unique_sites(
             analysis_layer, dem_layer=harness.dsm, suffix="_qtw", persist=False

@@ -308,6 +308,7 @@ class TAArcViewshedDialog(QDialog):
         self.combo_pings.layerChanged.connect(self._refresh_layer_combo_tooltips)
         self._quick_model = None
         self._quick_force_full = False
+        self._quick_layer_id = None
 
         self.check_rolling_window.toggled.connect(self._refresh_quick_summary)
         self.check_force_rebuild.toggled.connect(self._refresh_quick_summary)
@@ -568,10 +569,19 @@ class TAArcViewshedDialog(QDialog):
         self._refresh_quick_summary()
 
     def _rebuild_quick_timeline(self, layer):
+        previous_layer_id = self._quick_layer_id
+        previous_handles = self.timeline.handles()
+        keep_selection = (
+            self._quick_model is not None
+            and layer is not None
+            and previous_layer_id
+            and layer.id() == previous_layer_id
+        )
         self._quick_force_full = False
         unsupported = unsupported_time_bin_minutes(layer) if layer is not None else None
         if layer is None or not is_prepared_ping_layer(layer):
             self._quick_model = None
+            self._quick_layer_id = None
             self.timeline.set_model(None)
             self.timeline.set_interactive(False)
             for button in self.quick_buttons.values():
@@ -580,6 +590,7 @@ class TAArcViewshedDialog(QDialog):
         if unsupported is not None:
             self._quick_force_full = True
             self._quick_model = None
+            self._quick_layer_id = None
             self.timeline.set_model(None)
             self.timeline.set_interactive(False)
             for button in self.quick_buttons.values():
@@ -587,7 +598,11 @@ class TAArcViewshedDialog(QDialog):
             return
         model = build_timeline_model(layer)
         self._quick_model = model if model.get("ok") else None
-        left, right = quick_button_handles(model if model.get("ok") else {}, "Full analysis")
+        self._quick_layer_id = layer.id() if self._quick_model else None
+        if keep_selection and self._quick_model:
+            left, right = previous_handles
+        else:
+            left, right = quick_button_handles(model if model.get("ok") else {}, "Full analysis")
         self.timeline.set_model(model if model.get("ok") else None, left, right)
         enabled = bool(self._quick_model)
         self.timeline.set_interactive(enabled)
