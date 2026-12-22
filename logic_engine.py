@@ -1632,6 +1632,121 @@ class TAArcViewshedEngine:
         finally:
             dataset = None
 
+    def _master_pixel_size(self, path):
+        """Return absolute pixel width and height of a master raster."""
+        from osgeo import gdal
+
+        dataset = gdal.Open(path, gdal.GA_ReadOnly)
+        if dataset is None:
+            return None
+        try:
+            geotransform = dataset.GetGeoTransform()
+            return abs(geotransform[1]), abs(geotransform[5])
+        finally:
+            dataset = None
+
+    def _cutline_smaller_than_pixel(self, geom, path):
+        """True when the arc bbox cannot cover one master pixel in either axis."""
+        if geom is None or geom.isEmpty():
+            return False
+        pixel = self._master_pixel_size(path)
+        if not pixel:
+            return False
+        bbox = geom.boundingBox()
+        return bbox.width() < pixel[0] or bbox.height() < pixel[1]
+
+    def _covering_pixel_output_bounds(self, geom, path):
+        """
+        Master-grid window covering *geom*, at least one pixel on each axis.
+
+        GDAL Warp cannot create a 0-width or 0-height raster. Cascade overlap
+        slivers can be smaller than the DSM pixel, so cropToCutline fails with
+        'sizes must be larger than zero' even when the master is valid.
+        """
+        from osgeo import gdal
+
+        dataset = gdal.Open(path, gdal.GA_ReadOnly)
+        if dataset is None:
+            raise RuntimeError("Master file could not be opened with GDAL.")
+        try:
+            geotransform = dataset.GetGeoTransform()
+            cols = dataset.RasterXSize
+            rows = dataset.RasterYSize
+        finally:
+            dataset = None
+
+        bbox = geom.boundingBox()
+        corners = (
+            (bbox.xMinimum(), bbox.yMinimum()),
+            (bbox.xMinimum(), bbox.yMaximum()),
+            (bbox.xMaximum(), bbox.yMinimum()),
+            (bbox.xMaximum(), bbox.yMaximum()),
+        )
+        pixel_x = []
+        pixel_y = []
+        det = geotransform[1] * geotransform[5] - geotransform[2] * geotransform[4]
+        if det == 0:
+            raise RuntimeError("Master geotransform is not invertible.")
+        for x, y in corners:
+            px = (
+                geotransform[5] * (x - geotransform[0])
+                - geotransform[2] * (y - geotransform[3])
+            ) / det
+            py = (
+                -geotransform[4] * (x - geotransform[0])
+                + geotransform[1] * (y - geotransform[3])
+            ) / det
+            pixel_x.append(px)
+            pixel_y.append(py)
+
+        col0 = int(math.floor(min(pixel_x)))
+        col1 = int(math.ceil(max(pixel_x)))
+        row0 = int(math.floor(min(pixel_y)))
+        row1 = int(math.ceil(max(pixel_y)))
+        if col1 <= col0:
+            col1 = col0 + 1
+        if row1 <= row0:
+            row1 = row0 + 1
+        col0 = max(0, min(cols - 1, col0))
+        row0 = max(0, min(rows - 1, row0))
+        col1 = max(col0 + 1, min(cols, col1))
+        row1 = max(row0 + 1, min(rows, row1))
+
+        def pixel_to_world(col, row):
+            x = geotransform[0] + col * geotransform[1] + row * geotransform[2]
+            y = geotransform[3] + col * geotransform[4] + row * geotransform[5]
+            return x, y
+
+        x0, y0 = pixel_to_world(col0, row0)
+        x1, y1 = pixel_to_world(col1, row1)
+        return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+
+    def _warp_cutline_to_memory(
+        self,
+        path,
+        mask_vsi_path,
+        crs_authid,
+        output_bounds,
+        crop_to_cutline,
+        actual_nodata,
+    ):
+        """Warp one master through the cutline into an in-memory raster."""
+        from osgeo import gdal
+
+        warp_kwargs = {
+            "format": "MEM",
+            "outputBounds": list(output_bounds),
+            "cutlineDSName": mask_vsi_path,
+            "cropToCutline": bool(crop_to_cutline),
+            "srcSRS": crs_authid,
+            "dstSRS": crs_authid,
+            "creationOptions": ["COMPRESS=LZW"],
+        }
+        if actual_nodata is not None:
+            warp_kwargs["srcNodata"] = actual_nodata
+            warp_kwargs["dstNodata"] = actual_nodata
+        return gdal.Warp("", path, **warp_kwargs)
+
     def _write_cutline_mask(self, feat, crs_authid, mask_vsi_path, window, site, path):
         """Write a valid non-empty cutline mask. MultiPolygon pockets are stored as MultiPolygon."""
         from osgeo import gdal, ogr, osr
@@ -1790,6 +1905,15 @@ class TAArcViewshedEngine:
 
         for tower, path in zip(towers, raster_paths):
             self._check_master_for_crop(path, feat.geometry(), window, tower)
+
+        # Sub-pixel cascade slivers cannot use cropToCutline: GDAL refuses a 0xN raster.
+        use_pixel_window = self._cutline_smaller_than_pixel(
+            feat.geometry(), raster_paths[0]
+        )
+        if use_pixel_window:
+            minX, minY, maxX, maxY = self._covering_pixel_output_bounds(
+                feat.geometry(), raster_paths[0]
+            )
         
         # Write mask geometry to an in-memory GeoPackage for GDAL Warp cutline
         mask_vsi_path = f"/vsimem/mask_{uuid.uuid4().hex}.gpkg"
@@ -1817,22 +1941,42 @@ class TAArcViewshedEngine:
                 src_band = src_ds.GetRasterBand(1)
                 actual_nodata = src_band.GetNoDataValue()
                 src_ds = None
-                
-                warp_kwargs = {
-                    'format': 'MEM',
-                    'outputBounds': [minX, minY, maxX, maxY],
-                    'cutlineDSName': mask_vsi_path,
-                    'cropToCutline': True,
-                    'srcSRS': crs_authid,
-                    'dstSRS': crs_authid,
-                    'creationOptions': ['COMPRESS=LZW']
-                }
-                if actual_nodata is not None:
-                    warp_kwargs['srcNodata'] = actual_nodata
-                    warp_kwargs['dstNodata'] = actual_nodata
-                    
-                # Need to use standard dict options for Python GDAL bindings
-                ds = gdal.Warp('', path, **warp_kwargs)
+
+                ds = None
+                warp_error = None
+                try:
+                    ds = self._warp_cutline_to_memory(
+                        path,
+                        mask_vsi_path,
+                        crs_authid,
+                        [minX, minY, maxX, maxY],
+                        not use_pixel_window,
+                        actual_nodata,
+                    )
+                except Exception as exc:
+                    warp_error = exc
+                    ds = None
+
+                if (not ds) and (not use_pixel_window):
+                    last = self._gdal_last_error().lower()
+                    err_text = "{0} {1}".format(warp_error or "", last).lower()
+                    if "larger than zero" in err_text:
+                        pix_bounds = self._covering_pixel_output_bounds(
+                            feat.geometry(), path
+                        )
+                        try:
+                            ds = self._warp_cutline_to_memory(
+                                path,
+                                mask_vsi_path,
+                                crs_authid,
+                                pix_bounds,
+                                False,
+                                actual_nodata,
+                            )
+                            warp_error = None
+                        except Exception as exc:
+                            warp_error = exc
+                            ds = None
                 
                 if not ds:
                     raise RuntimeError(

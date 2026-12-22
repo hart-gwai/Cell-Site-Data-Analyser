@@ -930,6 +930,54 @@ def run_tests():
             json.dumps(got),
         )
 
+        sliver_layer = QgsVectorLayer("MultiPolygon?crs=EPSG:2326", "sliver", "memory")
+        sliver_provider = sliver_layer.dataProvider()
+        sliver_provider.addAttributes(
+            [
+                QgsField("Participating_Towers", QVariant.String),
+                QgsField("Timestamp", QVariant.String),
+            ]
+        )
+        sliver_layer.updateFields()
+        sliver_feat = QgsFeature(sliver_layer.fields())
+        sliver_feat.setGeometry(
+            QgsGeometry.fromWkt(
+                "MULTIPOLYGON(((836250.0 820450.0, 836250.7 820450.0, "
+                "836250.7 820450.5, 836250.0 820450.5, 836250.0 820450.0)))"
+            )
+        )
+        sliver_feat.setAttributes(["SITE_A", "2026-12-14 21:39:00"])
+        sliver_provider.addFeature(sliver_feat)
+        sliver_feat = next(sliver_layer.getFeatures())
+        sliver_ok = False
+        sliver_msg = ""
+        try:
+            sliver_computed = crop_engine._compute_clipped_viewshed_binary(
+                sliver_feat,
+                "cascade",
+                6,
+                ["SITE_A"],
+                ["SITE_A"],
+                crop_dir,
+                "2026-12-14 21_39",
+                "SITE_A",
+            )
+            sliver_ok = (
+                sliver_computed is not None
+                and sliver_computed["binary"].size > 0
+                and sliver_computed["binary"].shape[0] >= 1
+                and sliver_computed["binary"].shape[1] >= 1
+            )
+            sliver_msg = "shape={0}".format(list(sliver_computed["binary"].shape))
+        except Exception as exc:
+            sliver_msg = str(exc)
+        record(
+            26,
+            "Sub-pixel cascade sliver crops to the covering master pixel",
+            sliver_ok,
+            sliver_msg[:240],
+        )
+
         joined = []
         for name in (
             "logic_engine.py",
